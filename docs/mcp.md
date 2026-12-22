@@ -17,6 +17,11 @@ control responses. JSON-RPC envelope validation is shared through `craft-jsonrpc
 MCP initialization, version negotiation and tool envelopes are shared through `craft-mcp`.
 Its compatibility policy retains calls before initialization and batched initialization for
 existing clients. StencilCraft retains its own tools and legacy control methods.
+`stencilcraft-cli mcp` refuses to start without `--automation-read-root DIR` and
+`--automation-write-root DIR`. Relative paths in requests start in the matching root, and a path
+that resolves outside it (`..`, an absolute path, a symlink) is refused, for `doc.open`,
+`import.file`, `font.file` (read) and every export, save and tile path (write). The bridge
+(`--control`) takes no roots: it relays to the desktop app, whose control socket is token-protected.
 The stdio server's session is headless. The desktop app's `--control` socket is different: it
 queues each request onto the UI thread and handles it against the engine behind the visible
 canvas, so `doc.summary` reports the open document, edits are undoable in the app, and the

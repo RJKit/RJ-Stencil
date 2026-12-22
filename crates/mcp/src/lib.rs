@@ -5,6 +5,9 @@
 //! parameter must never abort the session (`docs/mcp.md`): every request with a
 //! parseable id gets exactly one response.
 
+mod roots;
+
+pub use roots::Roots;
 use stencilcraft_doc::FORMAT_NAME;
 use stencilcraft_engine::{Command, Engine};
 
@@ -29,6 +32,8 @@ pub struct Session {
     pub engine: Engine,
     /// Where the last `doc.open` loaded from, so Save can default there.
     last_path: Option<String>,
+    /// Agent sessions only read and write below these folders (AGENTS.md rule 18).
+    roots: Option<Roots>,
     mcp: craft_mcp::Session,
     hardware: HardwareAccess,
 }
@@ -50,6 +55,7 @@ impl Session {
         Self {
             engine: Engine::default(),
             last_path: None,
+            roots: None,
             hardware: HardwareAccess::Direct,
             mcp: craft_mcp::Session::new(
                 "stencilcraft",
@@ -65,12 +71,94 @@ impl Session {
         Self {
             engine,
             last_path: None,
+            roots: None,
             hardware: HardwareAccess::Direct,
             mcp: craft_mcp::Session::new(
                 "stencilcraft",
                 env!("CARGO_PKG_VERSION"),
                 craft_mcp::Policy::Compatible,
             ),
+        }
+    }
+
+    /// Confine every path the session reads or writes to `roots`: relative paths start in
+    /// the root, anything that resolves outside it (`..`, a link, an absolute path) is refused.
+    /// Without roots the session is unrestricted, which is for the desktop's own control
+    /// channel and tests, never for an agent entry point.
+    pub fn with_roots(mut self, roots: Roots) -> Self {
+        self.roots = Some(roots);
+        self
+    }
+
+    /// `requested` resolved for reading under the read root.
+    fn read_path(&self, requested: &str) -> Result<String, ProtocolError> {
+        match &self.roots {
+            Some(roots) => roots.read_path(requested),
+            None => Ok(requested.to_string()),
+        }
+    }
+
+    /// `requested` resolved for writing under the write root.
+    fn write_path(&self, requested: &str) -> Result<String, ProtocolError> {
+        match &self.roots {
+            Some(roots) => roots.write_path(requested),
+            None => Ok(requested.to_string()),
+        }
+    }
+
+    /// Params with every path replaced by its confined form, or an error when one escapes.
+    fn confine(
+        &self,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        let mut params = params.clone();
+        let reads = matches!(method, "doc.open" | "import.file");
+        let writes = matches!(
+            method,
+            "doc.save"
+                | "export.svg"
+                | "export.dxf"
+                | "export.gcode"
+                | "tile.run"
+                | "tile.preview"
+                | "export.pdf"
+                | "export.image"
+                | "export.print-sheet"
+                | "machine.dry_run"
+        );
+        if (reads || writes)
+            && let Some(slot) = params.get_mut("path")
+            && let Some(requested) = slot.as_str()
+        {
+            let resolved = if reads {
+                self.read_path(requested)?
+            } else {
+                self.write_path(requested)?
+            };
+            *slot = serde_json::Value::String(resolved);
+        }
+        self.confine_fonts(&mut params)?;
+        Ok(params)
+    }
+
+    /// Text commands name a font file (`font.file`) anywhere in their params: read it below
+    /// the read root like any other file.
+    fn confine_fonts(&self, value: &mut serde_json::Value) -> Result<(), ProtocolError> {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::Object(font)) = map.get_mut("font")
+                    && let Some(file) = font.get_mut("file")
+                    && let Some(requested) = file.as_str()
+                {
+                    *file = serde_json::Value::String(self.read_path(requested)?);
+                }
+                map.values_mut().try_for_each(|v| self.confine_fonts(v))
+            }
+            serde_json::Value::Array(items) => {
+                items.iter_mut().try_for_each(|v| self.confine_fonts(v))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -239,6 +327,13 @@ impl Session {
         method: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, ProtocolError> {
+        let confined;
+        let params = if self.roots.is_some() {
+            confined = self.confine(method, params)?;
+            &confined
+        } else {
+            params
+        };
         match method {
             "doc.open" => {
                 let path = str_param(params, "path")?;
@@ -357,7 +452,7 @@ impl Session {
                 .map_err(|e| ProtocolError::Bad(e.to_string()))?;
                 let count = pieces.len();
                 for (i, piece) in pieces.iter().enumerate() {
-                    let tile_path = format!("{path}-{i:02}.svg");
+                    let tile_path = self.write_path(&format!("{path}-{i:02}.svg"))?;
                     let text = stencilcraft_import::write_document(piece, "svg", 300.0)
                         .map_err(|e| ProtocolError::Bad(e.to_string()))?;
                     std::fs::write(&tile_path, text)
@@ -535,7 +630,7 @@ impl Session {
                         path.clone()
                     } else {
                         let stem = path.strip_suffix(".png").unwrap_or(&path);
-                        format!("{stem}-{i:02}.png")
+                        self.write_path(&format!("{stem}-{i:02}.png"))?
                     };
                     std::fs::write(&file, png)
                         .map_err(|e| ProtocolError::Bad(format!("{file}: {e}")))?;
@@ -2630,5 +2725,95 @@ mod tests {
         let mut session = Session::default();
         assert!(session.handle_line("   ").unwrap().is_none());
         assert!(session.handle_line("\t\n").unwrap().is_none());
+    }
+
+    fn confined_session(name: &str) -> (Session, std::path::PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("stencilcraft-mcp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["read", "write", "outside"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let roots = Roots::new(&base.join("read"), &base.join("write")).unwrap();
+        (Session::default().with_roots(roots), base)
+    }
+
+    fn ok(session: &mut Session, request: serde_json::Value) -> bool {
+        let reply = session.handle_line(&request.to_string()).unwrap().unwrap();
+        reply.contains("\"ok\":true")
+    }
+
+    #[test]
+    fn confined_session_refuses_escaping_paths() {
+        let (mut session, base) = confined_session("escape");
+        let outside = base.join("outside").join("x.svg");
+        std::fs::write(&outside, "<svg/>").unwrap();
+        for (method, path) in [
+            ("doc.open", outside.to_str().unwrap()),
+            ("import.file", "../outside/x.svg"),
+            ("doc.save", "../outside/x.stencilcraft"),
+            ("export.svg", outside.to_str().unwrap()),
+            ("export.dxf", "../outside/x.dxf"),
+            ("export.gcode", "../outside/x.gcode"),
+            ("export.pdf", "../outside/x.pdf"),
+            ("export.image", "../outside/x.png"),
+            ("export.print-sheet", "../outside/x.pdf"),
+            ("tile.run", "../outside/tile"),
+            ("tile.preview", "../outside/tile"),
+            ("machine.dry_run", "../outside/x.bin"),
+        ] {
+            let params = serde_json::json!({"path": path, "sheet_w": 100.0, "sheet_h": 100.0});
+            assert!(
+                !ok(
+                    &mut session,
+                    serde_json::json!({"id": 1, "method": method, "params": params})
+                ),
+                "{method} {path}"
+            );
+        }
+        assert!(!base.join("outside").join("x.dxf").exists());
+        assert!(!base.join("outside").join("tile-00.svg").exists());
+        assert!(ok(
+            &mut session,
+            serde_json::json!({"id": 2, "method": "export.svg", "params": {"path": "a.svg"}})
+        ));
+        assert!(base.join("write").join("a.svg").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn confined_session_refuses_a_font_file_outside_the_read_root() {
+        let (mut session, base) = confined_session("font");
+        let font = base.join("outside").join("f.ttf");
+        std::fs::write(&font, [0u8; 8]).unwrap();
+        let request = serde_json::json!({"id": 1, "method": "command.execute", "params": {
+            "command": "text.add",
+            "params": {"text": "A", "font": {"family": "x", "file": font}, "size": 12.0, "x": 0.0, "y": 0.0}}});
+        let reply = session.handle_line(&request.to_string()).unwrap().unwrap();
+        assert!(reply.contains("outside the read root"), "{reply}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_session_refuses_symlinks_out_of_the_roots() {
+        let (mut session, base) = confined_session("symlink");
+        let outside = base.join("outside");
+        std::fs::write(outside.join("x.svg"), "<svg/>").unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("write").join("dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("x.svg"), base.join("read").join("x.svg")).unwrap();
+        assert!(!ok(
+            &mut session,
+            serde_json::json!({"id": 1, "method": "export.svg", "params": {"path": "dir/x.svg"}})
+        ));
+        assert!(!ok(
+            &mut session,
+            serde_json::json!({"id": 2, "method": "import.file", "params": {"path": "x.svg"}})
+        ));
+        assert_eq!(
+            std::fs::read_to_string(outside.join("x.svg")).unwrap(),
+            "<svg/>"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
