@@ -148,6 +148,59 @@ fn execute(
     let HardwareCommand::Cut {
         model,
         location,
+        bluetooth,
+        send,
+        packet_bytes,
+        ..
+    } = command
+    else {
+        return devices();
+    };
+    let (caps, job, program) = cut_program(doc, command)?;
+    if !send {
+        return Ok(
+            serde_json::json!({"model":model,"bytes":program.to_stream().len(),"sent":false}),
+        );
+    }
+    if let Some(target) = bluetooth {
+        send_bluetooth(caps, target, &job, cancel)
+    } else {
+        send_usb(
+            caps,
+            location,
+            &job,
+            packet_bytes.unwrap_or(machine::AUTO_PACKET_BYTES),
+            cancel,
+        )
+    }
+}
+
+/// The byte stream the cutter would receive for a `hardware.cut` command, built with the
+/// same checks and limits as sending it. Touches no hardware: the caller writes it to a
+/// file for a plotter that cuts from storage.
+pub fn plot_data(
+    doc: &stencilcraft_doc::Document,
+    command: &HardwareCommand,
+) -> Result<Vec<u8>, EngineError> {
+    cut_program(doc, command)
+        .map(|(_, _, program)| program.to_stream())
+        .map_err(|e| EngineError::Invalid(e.to_string()))
+}
+
+/// Validate a cut command against the model's limits and encode its program.
+fn cut_program(
+    doc: &stencilcraft_doc::Document,
+    command: &HardwareCommand,
+) -> Result<
+    (
+        &'static machine::Capabilities,
+        machine::CutJob,
+        machine::CutProgram,
+    ),
+    machine::MachineError,
+> {
+    let HardwareCommand::Cut {
+        model,
         mat,
         force,
         speed,
@@ -157,18 +210,18 @@ fn execute(
         holder,
         passes,
         mirror,
-        bluetooth,
-        send,
         order,
         interior_first,
         overcut_mm,
         weld,
         track_enhancing,
-        packet_bytes,
         clip_inset_mm,
+        ..
     } = command
     else {
-        return devices();
+        return Err(machine::MachineError::Config(
+            "Only a cut command has plot data".into(),
+        ));
     };
     let order = match order.as_deref() {
         None => machine::CutOrder::default(),
@@ -263,9 +316,11 @@ fn execute(
             },
             tool,
             paths,
+            // A machine with no documented range takes force or speed from its own
+            // panel: the command's value is not sent (the encoder would refuse it).
             settings: machine::OpSettings {
-                force: Some(*force),
-                speed: Some(*speed),
+                force: caps.force.is_some().then_some(*force),
+                speed: caps.speed.is_some().then_some(*speed),
                 depth: *depth,
                 passes: *passes,
                 ..Default::default()
@@ -280,22 +335,7 @@ fn execute(
         ..Default::default()
     };
     let program = machine::dry_run(caps, &job)?;
-    if !send {
-        return Ok(
-            serde_json::json!({"model":model,"bytes":program.to_stream().len(),"sent":false}),
-        );
-    }
-    if let Some(target) = bluetooth {
-        send_bluetooth(caps, target, &job, cancel)
-    } else {
-        send_usb(
-            caps,
-            location,
-            &job,
-            packet_bytes.unwrap_or(machine::AUTO_PACKET_BYTES),
-            cancel,
-        )
-    }
+    Ok((caps, job, program))
 }
 
 /// Whether this build can offer Bluetooth LE in the Send tab.

@@ -539,10 +539,142 @@ impl StencilApp {
     }
 }
 
+/// The file extension for plot data in `protocol`: `plt` is the usual name for an HP-GL
+/// plot file; the other streams have no common extension.
+fn plot_extension(protocol: stencilcraft_machine::ProtocolId) -> &'static str {
+    match protocol {
+        stencilcraft_machine::ProtocolId::Hpgl => "plt",
+        _ => "bin",
+    }
+}
+
+/// The path of job `index` of `count`: `path` itself for a single job, else `path` with a
+/// two-digit number added to its stem (`plot-01.plt`).
+fn plot_path(path: &std::path::Path, index: usize, count: usize) -> std::path::PathBuf {
+    if count <= 1 {
+        return path.to_path_buf();
+    }
+    let stem = path
+        .file_stem()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("plot");
+    let mut name = format!("{stem}-{:02}", index + 1);
+    if let Some(ext) = path.extension().and_then(std::ffi::OsStr::to_str) {
+        name.push('.');
+        name.push_str(ext);
+    }
+    path.with_file_name(name)
+}
+
+impl StencilApp {
+    /// Write the Send tab's job as plot data: the byte stream the chosen cutter would
+    /// receive, for a plotter that cuts from a storage device. Uses the same encoder and
+    /// limits as sending and touches no hardware. A job with a row per colour or layer
+    /// writes one numbered file per row, in cutting order. Nothing is written unless every
+    /// row encodes.
+    pub fn save_plot_data(&mut self) {
+        let Some(caps) = crate::machine_catalog::caps(self.send.model).filter(|c| c.encodable())
+        else {
+            self.send.summary = Some(vec![crate::i18n::t(
+                "This machine has no plot data format. Export a file from the File menu.",
+            )]);
+            return;
+        };
+        let jobs = self.send_jobs(false);
+        let mut streams = Vec::with_capacity(jobs.len());
+        for (doc, command) in &jobs {
+            match stencilcraft_engine::hardware::plot_data(doc, command) {
+                Ok(bytes) => streams.push(bytes),
+                Err(error) => {
+                    self.send.summary = Some(vec![error.to_string()]);
+                    return;
+                }
+            }
+        }
+        if streams.is_empty() {
+            self.send.summary = Some(vec![crate::i18n::t("Nothing to save: no row is on.")]);
+            return;
+        }
+        let ext = plot_extension(caps.protocol);
+        let Some(path) = self
+            .picker
+            .save(&[("Plot data", &[ext])], &format!("plot.{ext}"))
+        else {
+            return;
+        };
+        let count = streams.len();
+        let mut lines = Vec::with_capacity(count + 1);
+        for (index, bytes) in streams.iter().enumerate() {
+            let file = plot_path(&path, index, count);
+            if let Err(error) = std::fs::write(&file, bytes) {
+                lines.push(format!("{}: {error}", file.display()));
+                self.send.summary = Some(lines);
+                return;
+            }
+            lines.push(format!("{} ({} bytes)", file.display(), bytes.len()));
+        }
+        lines.insert(
+            0,
+            crate::i18n::t("Saved plot data for {machine}. Not sent to a cutter.")
+                .replace("{machine}", &caps.name),
+        );
+        if caps.force.is_none() || caps.speed.is_none() {
+            lines.push(crate::i18n::t(
+                "Force and speed that this machine takes from its panel are not in the file.",
+            ));
+        }
+        self.send.summary = Some(lines);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use stencilcraft_engine::Command;
+
+    #[test]
+    fn saved_plot_data_is_the_stream_the_cut_would_send() {
+        let dir = std::env::temp_dir().join(format!("stencilcraft-plot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("job.plt");
+        let mut app = StencilApp::new(None);
+        app.send.model = "generic-hpgl";
+        app.mat = stencilcraft_machine::Mat::None;
+        app.run_command(Command::ShapeAddRect {
+            x: 10.0,
+            y: 10.0,
+            width: 30.0,
+            height: 20.0,
+        });
+        let expected =
+            stencilcraft_engine::hardware::plot_data(&app.engine.doc, &app.cut_command(false))
+                .unwrap();
+        app.picker = crate::pickers::Picker::scripted([crate::pickers::Pick::Path(path.clone())]);
+        app.save_plot_data();
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        assert!(!expected.is_empty());
+
+        // A job that does not encode writes nothing and says why.
+        let empty = dir.join("empty.plt");
+        let mut app = StencilApp::new(None);
+        app.send.model = "generic-hpgl";
+        app.picker = crate::pickers::Picker::scripted([crate::pickers::Pick::Path(empty.clone())]);
+        app.save_plot_data();
+        assert!(!empty.exists());
+        assert!(app.send.summary.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn several_rows_get_numbered_plot_files() {
+        let path = std::path::Path::new("out/plot.plt");
+        assert_eq!(plot_path(path, 0, 1), path);
+        let first = plot_path(path, 0, 2);
+        let second = plot_path(path, 1, 2);
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), path.parent());
+        assert_eq!(first.extension(), path.extension());
+    }
 
     #[test]
     fn custom_materials_save_apply_and_replace() {

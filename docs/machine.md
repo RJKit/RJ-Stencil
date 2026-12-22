@@ -14,6 +14,11 @@ architecture (CutJob, Capabilities, Protocol, Transport, DeviceRegistry) is in
 - **Dry run by default.** `cut` prints a transcript; `--out FILE` writes the byte
   stream to a file. Neither touches hardware. Only `--device …` sends, or the explicit desktop USB Send action moves hardware. The engine also exposes
   `hardware.cut` with `send: true`; control clients must treat this as a physical action.
+- **Plot data to a file.** The Send tab's "Save plot data…" writes the byte stream the
+  chosen cutter would receive, with the same encoder and limits as sending, for a plotter
+  that cuts from a storage device. A job with a row per colour or layer writes one numbered
+  file per row. On a machine that takes force or speed from its panel, those values are not
+  in the stream. Not tried on a plotter here.
 - **Reject, never clamp.** `encode_job` checks every value against the model's
   catalog row and returns `MachineError::Limit` naming the knob and the allowed
   range: force, speed, tool holder, tool, AutoBlade depth (0–10, holder 1), passes

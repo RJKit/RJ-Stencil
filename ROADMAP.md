@@ -102,6 +102,10 @@ Completed items should be marked here only when behavior is usable end-to-end.
 
 ## Progress log
 
+- 2026-12-22 — Send › Save plot data… (#344) writes the encoded job to a file for a
+  plotter that cuts from a storage device, through the same encoder and limits as sending.
+  `hardware.cut` no longer refuses a machine whose force or speed is set on its panel: the
+  value is left out of the stream. Measured by unit tests; not tried on a plotter.
 - 2026-12-22 — Tiled export no longer leaves geometry out silently (#334): tiling covers
   the page, so shapes that extend past it are on no sheet, and the desktop status line,
   `run --tile-sheet`, `tile-preview`, `tile.run` and `tile.preview` now warn with the number

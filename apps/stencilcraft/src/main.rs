@@ -7437,6 +7437,14 @@ impl StencilApp {
                 summary.push("Legacy preview: action, tool, holder, passes and mirror are not reflected. Use Validate USB cut for the selected settings.".into());
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if Button::new(i18n::t("Save plot data…"))
+            .id_salt("send-save-plot-data")
+            .show(ui)
+            .clicked()
+        {
+            self.save_plot_data();
+        }
         self.send_advanced_ui(ui);
         self.send_queue_ui(ui);
         self.custom_materials_ui(ui);
