@@ -1394,6 +1394,7 @@ fn forwarded_args(launch: &launch_profile::Launch) -> Vec<std::ffi::OsString> {
     launch.passthrough_args_with_launcher_separator()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
     Help,
@@ -1405,6 +1406,7 @@ enum CliAction {
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_cli_args(args: &[std::ffi::OsString], nightly: bool) -> Result<CliAction, String> {
     let mut control_port: Option<u16> = None;
     let mut control_auth = craft_automation::args::ControlOptions::default();

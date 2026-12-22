@@ -18,12 +18,17 @@
 
 #[cfg(test)]
 use std::io::BufRead;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{BufReader, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{self, Receiver, Sender};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_arch = "wasm32"))]
 use craft_automation::security::{
     AUTH_DEADLINE, AuthStep, ConnectionLimiter, MAX_CONNECTIONS, MAX_REQUEST_BYTES,
     ServerHandshake, repeat_auth_reply,
@@ -106,11 +111,13 @@ impl Jobs {
 /// control request: the port is on loopback, but any local process and any web page
 /// the user opens can reach it, and the control methods read and write files and drive
 /// the cutter. At most [`MAX_CONNECTIONS`] connections are served at once.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn serve(port: u16, token: String, notify: impl Fn() + Send + Sync + 'static) -> Option<Jobs> {
     serve_with_timeout(port, token, REQUEST_TIMEOUT, notify)
 }
 
 /// [`serve`] with a chosen wait for the UI thread (tests use a short one).
+#[cfg(not(target_arch = "wasm32"))]
 fn serve_with_timeout(
     port: u16,
     token: String,
@@ -165,6 +172,16 @@ fn serve_with_timeout(
     Some(Jobs { rx, port, snapshot })
 }
 
+/// The browser build has no sockets: the control server only exists on desktop.
+#[cfg(target_arch = "wasm32")]
+pub fn serve(
+    _port: u16,
+    _token: String,
+    _notify: impl Fn() + Send + Sync + 'static,
+) -> Option<Jobs> {
+    None
+}
+
 fn hardware_command(value: &serde_json::Value) -> Option<&str> {
     let params = &value["params"];
     let command = match value["method"].as_str()? {
@@ -184,6 +201,7 @@ fn classic_inventory(value: &serde_json::Value) -> bool {
 /// Reads frames until the connection has authenticated with `token`. Nothing but the
 /// handshake is answered before that, a line is capped at [`MAX_REQUEST_BYTES`], and the
 /// whole sign-in must finish within [`AUTH_DEADLINE`]. `false`: the connection must close.
+#[cfg(not(target_arch = "wasm32"))]
 fn authenticate(reader: &mut BufReader<TcpStream>, out: &mut TcpStream, token: &str) -> bool {
     let started = Instant::now();
     let mut handshake = ServerHandshake::new();
@@ -211,6 +229,7 @@ fn authenticate(reader: &mut BufReader<TcpStream>, out: &mut TcpStream, token: &
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn handle_connection(
     stream: TcpStream,
     jobs: Sender<Job>,
