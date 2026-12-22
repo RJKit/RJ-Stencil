@@ -603,6 +603,19 @@ impl StencilApp {
             return;
         };
         let count = streams.len();
+        // The file dialog asked about replacing `path` only: a numbered file that is
+        // already there was never offered, so it is not replaced.
+        if count > 1
+            && let Some(taken) = (0..count)
+                .map(|index| plot_path(&path, index, count))
+                .find(|file| file.exists())
+        {
+            self.send.summary = Some(vec![
+                crate::i18n::t("{file} already exists. Choose another name or remove it.")
+                    .replace("{file}", &taken.display().to_string()),
+            ]);
+            return;
+        }
         let mut lines = Vec::with_capacity(count + 1);
         for (index, bytes) in streams.iter().enumerate() {
             let file = plot_path(&path, index, count);
@@ -663,6 +676,47 @@ mod tests {
         assert!(!empty.exists());
         assert!(app.send.summary.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_numbered_plot_file_that_exists_is_not_replaced() {
+        let dir =
+            std::env::temp_dir().join(format!("stencilcraft-plot-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("job.plt");
+        let mut app = StencilApp::new(None);
+        app.send.model = "generic-hpgl";
+        app.mat = stencilcraft_machine::Mat::None;
+        for x in [10.0, 60.0] {
+            app.run_command(Command::ShapeAddRect {
+                x,
+                y: 10.0,
+                width: 30.0,
+                height: 20.0,
+            });
+        }
+        let first = app.engine.doc.shapes().map(|s| s.id).next().unwrap();
+        app.set_selection([first]);
+        app.set_selection_colour(
+            crate::colour_panels::ColourTarget::Line,
+            Some("#ff0000".into()),
+        );
+        app.send.mode = SendMode::LineColor;
+        app.send.rows = rows_for(&app.engine.doc, SendMode::LineColor, &[], (false, 10, 5, 1));
+        assert!(app.send_jobs(false).len() > 1, "one job per line colour");
+        let second = plot_path(&path, 1, 2);
+        std::fs::write(&second, b"keep").unwrap();
+        app.picker = crate::pickers::Picker::scripted([crate::pickers::Pick::Path(path.clone())]);
+        app.save_plot_data();
+        let kept = std::fs::read(&second).unwrap();
+        let first_written = plot_path(&path, 0, 2).exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, b"keep");
+        assert!(
+            !first_written,
+            "nothing is written when a destination is taken"
+        );
     }
 
     #[test]

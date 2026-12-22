@@ -420,6 +420,18 @@ impl StencilApp {
                     self.export_make_vector(ext);
                 }
             }
+            // A machine with an encoder but no direct connection here is the one that
+            // most needs the stream as a file.
+            #[cfg(not(target_arch = "wasm32"))]
+            if profile.is_some_and(Capabilities::encodable)
+                && Button::new(i18n::t("Save plot data…"))
+                    .enabled(included > 0)
+                    .id_salt(("make-export", "plot-data"))
+                    .show(ui)
+                    .clicked()
+            {
+                self.save_plot_data();
+            }
         }
     }
 }
@@ -636,6 +648,35 @@ mod tests {
         assert!(!h.state().cutter_chosen());
         assert!(h.state().send.devices.is_empty());
         assert!(!h.state().send.manual_classic);
+    }
+
+    #[test]
+    fn a_machine_with_an_encoder_but_no_connection_saves_plot_data_from_make() {
+        let dir =
+            std::env::temp_dir().join(format!("stencilcraft-make-plot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("job.plt");
+        let mut app = StencilApp::new(None);
+        app.select_machine("generic-hpgl");
+        app.mat = Mat::None;
+        app.run_command(Command::ShapeAddRect {
+            x: 10.0,
+            y: 10.0,
+            width: 30.0,
+            height: 20.0,
+        });
+        app.picker = crate::pickers::Picker::scripted([crate::pickers::Pick::Path(path.clone())]);
+        let mut h = Harness::builder()
+            .with_size([720.0, 1400.0])
+            .with_context_setup(|ctx| crate::framework::install_headless(ctx).unwrap())
+            .build_ui_state(|ui, app: &mut StencilApp| app.send_tab(ui), app);
+        h.run();
+        h.get_by_label("Save plot data…").click();
+        h.run();
+        let written = std::fs::read(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(written.is_ok_and(|bytes| !bytes.is_empty()));
     }
 
     #[test]
