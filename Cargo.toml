@@ -55,6 +55,7 @@ craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "875531c
 craft-menu = { git = "https://github.com/storytold/craft-libs", rev = "875531c29b68d98190d976ccb577536f03c908c8" }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "875531c29b68d98190d976ccb577536f03c908c8" }
 craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "875531c29b68d98190d976ccb577536f03c908c8" }
+craft-csv = { git = "https://github.com/storytold/craft-libs", rev = "875531c29b68d98190d976ccb577536f03c908c8" }
 # Reuse VectorCraft's Session command engine and curve-preserving geometry. StencilCraft adapts its
 # flat millimetre document at the engine boundary; keep the full engine's optional font bundle off.
 vectorcraft-engine = { git = "https://github.com/storytold/vectorcraft", rev = "6b3a6b8788ebcb420d69449199cbdf323888d27e", default-features = false }

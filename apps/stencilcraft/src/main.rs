@@ -106,6 +106,7 @@ mod menus;
 mod library_panel;
 mod machine_catalog;
 mod machine_menu;
+mod mail_merge;
 mod misc_panels;
 mod new_doc;
 mod object_menu;
@@ -1188,6 +1189,8 @@ pub enum TopMenuAction {
     ToggleGcodePreview,
     /// File › Import › DXF/PDF/AI-EPS.
     ImportVector(file_menu::ImportKind),
+    /// File › Mail Merge…: fill the document from a CSV file.
+    MailMerge,
     /// File › Export › PDF/PNG/JPEG.
     Export(file_menu::ExportKind),
     SaveSelectionAs,
@@ -5865,6 +5868,7 @@ impl StencilApp {
             TopMenuAction::OpenEffect(menu) => self.open_effect(menu),
             TopMenuAction::SendToLayer(index) => self.send_to_layer(index),
             TopMenuAction::ImportVector(kind) => self.import_vector_dialog(kind),
+            TopMenuAction::MailMerge => self.mail_merge_dialog(),
             TopMenuAction::Export(kind) => self.export_dialog(kind),
             TopMenuAction::SaveSelectionAs => self.save_selection_dialog(),
             TopMenuAction::ExportSelection => self.export_selection_dialog(),

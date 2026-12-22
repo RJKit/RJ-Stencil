@@ -1274,6 +1274,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-csv"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=875531c29b68d98190d976ccb577536f03c908c8#875531c29b68d98190d976ccb577536f03c908c8"
+dependencies = [
+ "memchr",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-dds"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=875531c29b68d98190d976ccb577536f03c908c8#875531c29b68d98190d976ccb577536f03c908c8"
@@ -6935,6 +6944,7 @@ dependencies = [
 name = "stencilcraft-engine"
 version = "0.1.0"
 dependencies = [
+ "craft-csv",
  "craft-raster-codecs",
  "craft-svg",
  "kurbo",

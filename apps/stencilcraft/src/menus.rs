@@ -350,6 +350,7 @@ fn file(app: &StencilApp) -> Vec<MenuEntry<A>> {
                 .into(),
             ],
         ),
+        when("Mail Merge…", A::MailMerge, app.has_live_text()),
         SEP,
         sub(
             "Export",
