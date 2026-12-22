@@ -6821,6 +6821,7 @@ dependencies = [
 name = "stencilcraft-cli"
 version = "0.1.0"
 dependencies = [
+ "craft-automation",
  "craft-file-formats",
  "craft-jsonrpc",
  "craft-raster-codecs",

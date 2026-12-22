@@ -113,7 +113,8 @@ lavapipe ICD that exists on your machine (`/usr/share/vulkan/icd.d/lvp_icd.json`
 `/usr/share/vulkan/icd.d/lvp_icd.x86_64.json` or `/etc/vulkan/icd.d/lvp_icd.json`), `DISPLAY` unset,
 `STENCILCRAFT_CONFIG_DIR` and `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME`
 under that private directory (`STENCILCRAFT_CONFIG_DIR` wins over `XDG_CONFIG_HOME`, so both must
-point there), and `--control PORT`. Send it `{"method":"ui.state"}`,
+point there), and `--control PORT` with `STENCILCRAFT_CONTROL_TOKEN` set to 64 hex digits. Send first
+`{"id":0,"method":"auth","params":{"token":"<token>"}}`, then `{"method":"ui.state"}`,
 `{"method":"ui.input","params":{"events":[...]}}`, `{"method":"ui.find","params":{"name":"…"}}` and
 `{"method":"app.screenshot","params":{"path":"/tmp/shot.png"}}` lines.
 Do not `pkill -f` a pattern that appears in your own command line: it kills your shell; use `pkill -x`.

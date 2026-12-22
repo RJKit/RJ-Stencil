@@ -25,8 +25,14 @@ window repaints. Requests are answered between frames, and only while the window
 forwarded to the app's `--control` socket instead of a private headless session, so an agent
 opening `stencilcraft-cli mcp --control …` in an MCP client edits the document the user can
 see. File paths refer to the server's filesystem; tools can read and write files accessible
-to the process. The control socket listens on `127.0.0.1` only, but it has no authentication: keep it
-on a trusted machine and review what connected clients do.
+to the process. The control socket listens on `127.0.0.1` only and every connection must sign in
+with a per-launch token before any request is read (the `auth` and `auth.challenge` frames of
+`craft-automation`). The app prints the token to stderr at start; give it a fixed one with
+`--control-token TOKEN`, `--control-token-file PATH` (created with mode 0600 when missing), or
+`STENCILCRAFT_CONTROL_TOKEN` / `STENCILCRAFT_CONTROL_TOKEN_FILE`. The bridge takes the same
+flags and variables, and refuses to start without a token. Without the token no local process or web
+page can reach the socket. Review what connected clients do: a signed-in client can still read and
+write any file the process can.
 
 The MCP tool names are `doc_open`, `doc_save`, `doc_summary`, `kerf_apply`, `export_svg`,
 `export_dxf`, `export_gcode`, `export_pdf`, `export_image`, `import_file`, `tile_run`,

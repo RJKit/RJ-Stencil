@@ -6,11 +6,20 @@
 //! document) and the reply comes back on stdout. Without it, `mcp` keeps its own
 //! headless session.
 
-use std::io::{BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
+use std::time::Duration;
 
-/// Relay stdin/stdout to the desktop control socket on `127.0.0.1:port`.
-pub fn run(port: u16) -> Result<(), String> {
+use craft_automation::security::{
+    AUTH_METHOD, CHALLENGE_METHOD, ProofRole, generate_nonce, handshake_proof, proof_matches,
+};
+
+/// How long the app has to answer the sign-in.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Relay stdin/stdout to the desktop control socket on `127.0.0.1:port`, signing in with
+/// `token` (the app prints it at start).
+pub fn run(port: u16, token: &str) -> Result<(), String> {
     use std::io::BufWriter;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -21,7 +30,7 @@ pub fn run(port: u16) -> Result<(), String> {
             continue;
         }
         let wants_response = expects_response(&line);
-        match forward(port, &line, wants_response) {
+        match forward(port, token, &line, wants_response) {
             Ok(Some(response)) => {
                 writeln!(out, "{response}").map_err(|e| format!("mcp: write: {e}"))?;
                 out.flush().map_err(|e| format!("mcp: flush: {e}"))?;
@@ -46,7 +55,12 @@ pub fn run(port: u16) -> Result<(), String> {
 ///
 /// Each request gets its own connection: the app keeps one session per connection
 /// and a proxy restart should not leave half-open state behind.
-fn forward(port: u16, line: &str, want_response: bool) -> Result<Option<String>, String> {
+fn forward(
+    port: u16,
+    token: &str,
+    line: &str,
+    want_response: bool,
+) -> Result<Option<String>, String> {
     let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| {
         format!(
             "desktop control socket 127.0.0.1:{port} is not reachable: {e} (start the app with --control {port})"
@@ -55,6 +69,8 @@ fn forward(port: u16, line: &str, want_response: bool) -> Result<Option<String>,
     let mut writer = stream
         .try_clone()
         .map_err(|e| format!("desktop control socket: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    sign_in(&mut writer, &mut reader, token)?;
     writer
         .write_all(format!("{line}\n").as_bytes())
         .map_err(|e| format!("desktop control socket: {e}"))?;
@@ -65,7 +81,7 @@ fn forward(port: u16, line: &str, want_response: bool) -> Result<Option<String>,
         return Ok(None);
     }
     let bytes = craft_jsonrpc::read_line(
-        &mut BufReader::new(stream),
+        &mut reader,
         craft_jsonrpc::Limits::default().max_message_bytes,
     )
     .map_err(|e| format!("desktop control socket: {e}"))?
@@ -75,6 +91,67 @@ fn forward(port: u16, line: &str, want_response: bool) -> Result<Option<String>,
         return Err("the app closed the control connection without answering".to_string());
     }
     Ok(Some(response.trim_end().to_string()))
+}
+
+/// The challenge handshake: the token never crosses the socket, and the app proves it holds
+/// the token before the proof of ours is sent, so a process that merely took the port learns
+/// nothing.
+fn sign_in(
+    writer: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    token: &str,
+) -> Result<(), String> {
+    let io = |e: std::io::Error| format!("desktop control socket: {e}");
+    writer.set_read_timeout(Some(SIGN_IN_TIMEOUT)).map_err(io)?;
+    let client_nonce = generate_nonce().map_err(|e| e.to_string())?;
+    let mut round_trip = |method: &str,
+                          params: serde_json::Value|
+     -> Result<serde_json::Value, String> {
+        let request = serde_json::json!({"id": 1, "method": method, "params": params});
+        writeln!(writer, "{request}").map_err(io)?;
+        writer.flush().map_err(io)?;
+        let mut reply = String::new();
+        reader.read_line(&mut reply).map_err(io)?;
+        let reply: serde_json::Value = serde_json::from_str(reply.trim_end()).map_err(|_| {
+            "desktop control socket: the app did not answer the sign-in".to_string()
+        })?;
+        if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+            Ok(reply.get("result").cloned().unwrap_or_default())
+        } else {
+            let why = reply.get("error").and_then(serde_json::Value::as_str);
+            Err(format!(
+                "desktop control socket refused the sign-in: {} (the app prints its control token at start; pass it with --control-token or --control-token-file)",
+                why.unwrap_or("no reason given")
+            ))
+        }
+    };
+    let challenge = round_trip(
+        CHALLENGE_METHOD,
+        serde_json::json!({"clientNonce": client_nonce}),
+    )?;
+    let field = |name: &str| {
+        challenge
+            .get(name)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let (server_nonce, server_proof) = (field("serverNonce"), field("serverProof"));
+    if !proof_matches(
+        token,
+        ProofRole::Server,
+        &client_nonce,
+        &server_nonce,
+        &server_proof,
+    ) {
+        return Err("desktop control socket did not prove it holds the control token".into());
+    }
+    let proof = handshake_proof(token, ProofRole::Client, &client_nonce, &server_nonce)
+        .map_err(|e| e.to_string())?;
+    round_trip(AUTH_METHOD, serde_json::json!({"proof": proof}))?;
+    // Requests wait for the app's own deadline, not the sign-in's.
+    writer.set_read_timeout(None).map_err(io)?;
+    Ok(())
 }
 
 /// Does this line need a reply? JSON-RPC requests carry an `id`; notifications do

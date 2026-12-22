@@ -198,8 +198,11 @@ fn run_tiles_the_poster_into_sheets() {
     }
 }
 
+const CONTROL_TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
 #[test]
 fn mcp_control_proxy_relays_to_the_desktop_socket() {
+    use craft_automation::security::{AuthStep, ServerHandshake};
     use std::net::TcpListener;
 
     // Stand in for the desktop app: answer each request line with a JSON-RPC result
@@ -213,14 +216,30 @@ fn mcp_control_proxy_relays_to_the_desktop_socket() {
                 return seen;
             };
             let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+            let mut out = stream;
+            // The app only reads a request once the connection has signed in.
+            let mut handshake = ServerHandshake::new();
             let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).is_err() {
+                    return seen;
+                }
+                let (reply, step) = handshake.reply(line.trim(), CONTROL_TOKEN);
+                let _ = writeln!(out, "{reply}");
+                match step {
+                    AuthStep::Authenticated => break,
+                    AuthStep::Challenged => {}
+                    AuthStep::Rejected => return seen,
+                }
+            }
+            line.clear();
             if reader.read_line(&mut line).is_err() {
                 return seen;
             }
             let value: serde_json::Value =
                 serde_json::from_str(line.trim()).unwrap_or(serde_json::Value::Null);
             seen.push(line.trim().to_string());
-            let mut out = stream;
             if let Some(id) = value.get("id") {
                 let reply = serde_json::json!({
                     "jsonrpc": "2.0",
@@ -235,6 +254,7 @@ fn mcp_control_proxy_relays_to_the_desktop_socket() {
 
     let mut child = bin()
         .args(["mcp", "--control", &port.to_string()])
+        .env("STENCILCRAFT_CONTROL_TOKEN", CONTROL_TOKEN)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -265,6 +285,74 @@ fn mcp_control_proxy_relays_to_the_desktop_socket() {
 }
 
 #[test]
+fn mcp_control_proxy_needs_a_token() {
+    let out = bin()
+        .args(["mcp", "--control", "9"])
+        .env_remove("STENCILCRAFT_CONTROL_TOKEN")
+        .env_remove("STENCILCRAFT_CONTROL_TOKEN_FILE")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .expect("runs");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--control-token"), "{stderr}");
+}
+
+#[test]
+fn mcp_control_proxy_sends_nothing_to_an_app_that_does_not_know_the_token() {
+    use std::net::TcpListener;
+    // A process that took the port without holding the token: it cannot prove the token, so
+    // the proxy must not send its proof or the request.
+    let listener = TcpListener::bind("127.0.0.1:0").ok().expect("bind a port");
+    let port = listener.local_addr().ok().expect("port").port();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+        let mut out = stream;
+        let mut seen = Vec::new();
+        let mut line = String::new();
+        while reader
+            .read_line(&mut line)
+            .ok()
+            .filter(|n| *n > 0)
+            .is_some()
+        {
+            seen.push(line.trim().to_string());
+            line.clear();
+            let wrong = "ab".repeat(32);
+            let _ = writeln!(
+                out,
+                "{}",
+                serde_json::json!({"id":1,"ok":true,"result":{"serverNonce":wrong,"serverProof":wrong}})
+            );
+        }
+        seen
+    });
+    let mut child = bin()
+        .args(["mcp", "--control", &port.to_string()])
+        .env("STENCILCRAFT_CONTROL_TOKEN", CONTROL_TOKEN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()
+        .expect("proxy starts");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":5,"method":"ping"}}"#)
+            .ok()
+            .expect("write");
+    }
+    let out = child.wait_with_output().ok().expect("proxy exits");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(stdout.contains("did not prove"), "{stdout}");
+    let seen = server.join().ok().expect("server thread");
+    assert_eq!(seen.len(), 1, "only the challenge was sent: {seen:?}");
+    assert!(!seen[0].contains(CONTROL_TOKEN), "{seen:?}");
+}
+
+#[test]
 fn mcp_control_proxy_reports_a_dead_socket() {
     // Nothing is listening on this port: a request must come back as an error rather
     // than leaving the client waiting.
@@ -275,6 +363,7 @@ fn mcp_control_proxy_reports_a_dead_socket() {
     drop(listener);
     let mut child = bin()
         .args(["mcp", "--control", &port.to_string()])
+        .env("STENCILCRAFT_CONTROL_TOKEN", CONTROL_TOKEN)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

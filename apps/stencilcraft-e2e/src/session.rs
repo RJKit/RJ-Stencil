@@ -20,6 +20,8 @@ pub struct Session {
     weston: Child,
     app: Child,
     port: u16,
+    /// The per-run control token, given to the app by environment and sent on every connection.
+    token: String,
     dir: PathBuf,
 }
 
@@ -154,6 +156,7 @@ impl Session {
             weston,
             app: placeholder,
             port: 0,
+            token: craft_automation::security::generate_token().map_err(|e| fail(e.to_string()))?,
             dir: dir.clone(),
         };
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -172,6 +175,8 @@ impl Session {
             .args(["--control", &port.to_string()])
             .arg(file)
             .env_remove("DISPLAY")
+            .env_remove("STENCILCRAFT_CONTROL_TOKEN_FILE")
+            .env("STENCILCRAFT_CONTROL_TOKEN", &session.token)
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("WAYLAND_DISPLAY", socket)
             .env("VK_ICD_FILENAMES", icd)
@@ -243,14 +248,22 @@ impl Session {
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
             .map_err(|e| e.to_string())?;
-        let line = json!({"id": 1, "method": method, "params": params}).to_string() + "\n";
+        let auth = json!({"id": 0, "method": "auth", "params": {"token": self.token}});
+        let line = auth.to_string()
+            + "\n"
+            + &json!({"id": 1, "method": method, "params": params}).to_string()
+            + "\n";
         stream
             .write_all(line.as_bytes())
             .map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(stream);
         let mut reply = String::new();
-        BufReader::new(stream)
-            .read_line(&mut reply)
-            .map_err(|e| e.to_string())?;
+        reader.read_line(&mut reply).map_err(|e| e.to_string())?;
+        if !reply.contains("\"authenticated\":true") {
+            return Err(format!("the app refused the control token: {reply}"));
+        }
+        reply.clear();
+        reader.read_line(&mut reply).map_err(|e| e.to_string())?;
         let reply: Value = serde_json::from_str(&reply).map_err(|e| format!("{e}: {reply}"))?;
         if reply.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(reply.get("result").cloned().unwrap_or(Value::Null))
