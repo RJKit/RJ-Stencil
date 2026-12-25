@@ -170,8 +170,9 @@ impl Session {
     ) -> Result<(), ProtocolError> {
         if let Some(text) = shape.text.as_deref_mut()
             && let Some(file) = text.font.file.as_mut()
+            && let Some(roots) = &self.roots
         {
-            *file = self.read_path(file)?;
+            *file = roots.stored_font(file)?;
         }
         if let Some(group) = shape.production.group.as_deref_mut() {
             for member in &mut group.members {
@@ -3004,6 +3005,41 @@ mod tests {
             session.engine.doc.shape_count(),
             0,
             "rejected document must not be installed"
+        );
+
+        // A missing local font must not make the stored outlines unavailable.
+        doc.get_shape_mut(id)
+            .unwrap()
+            .text
+            .as_mut()
+            .unwrap()
+            .font
+            .file = Some("fonts/missing.ttf".to_string());
+        let local = base.join("read").join("local.stencilcraft");
+        stencilcraft_doc::save_to(&doc, local.to_str().unwrap()).unwrap();
+        let reply = session
+            .handle_line(r#"{"id":2,"method":"doc.open","params":{"path":"local.stencilcraft"}}"#)
+            .unwrap()
+            .unwrap();
+        assert!(reply.contains("\"ok\":true"), "{reply}");
+        let font = session
+            .engine
+            .doc
+            .get_shape(id)
+            .unwrap()
+            .text
+            .as_ref()
+            .unwrap()
+            .font
+            .file
+            .as_deref()
+            .unwrap();
+        assert_eq!(
+            std::path::Path::new(font),
+            base.join("read")
+                .canonicalize()
+                .unwrap()
+                .join("fonts/missing.ttf")
         );
         let _ = std::fs::remove_dir_all(&base);
     }

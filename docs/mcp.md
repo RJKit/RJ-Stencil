@@ -22,7 +22,9 @@ existing clients. StencilCraft retains its own tools and legacy control methods.
 `--automation-write-root DIR`. Relative paths in requests start in the matching root, and a path
 that resolves outside it (`..`, an absolute path, a symlink) is refused, for `doc.open`,
 `import.file`, `font.file` (including fonts stored inside opened native documents) on read, and
-every export, save, tile and `machine.dry_run` path on write. The bridge
+every export, save, tile and `machine.dry_run` path on write. A document can open with a missing
+font under the read root. Its saved outlines remain visible, but editing the text may require
+restoring the font. A dangling link in the font path is refused. The bridge
 (`--control`) takes no roots (passing root flags with `--control` is refused) and is not confined:
 it relays to the desktop app, whose control socket listens on `127.0.0.1` with no authentication
 (see below).

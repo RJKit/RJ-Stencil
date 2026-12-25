@@ -103,41 +103,50 @@ impl Roots {
         requested: &str,
         what: &str,
     ) -> Result<PathBuf, ProtocolError> {
-        match std::fs::canonicalize(path) {
-            Ok(canonical) => {
-                self.inside(root, &canonical, requested, what)?;
-                Ok(canonical)
+        // Never probe successively shorter prefixes or expose the OS error.
+        // A dangling link must give the same reply as an existing outside target.
+        let canonical = std::fs::canonicalize(path).map_err(|_| denied(root, requested, what))?;
+        self.inside(root, &canonical, requested, what)?;
+        Ok(canonical)
+    }
+
+    /// A document may retain an unavailable font. Only accept a missing suffix
+    /// after verifying its existing prefix, without following dangling links.
+    pub(crate) fn stored_font(&self, requested: &str) -> Result<String, ProtocolError> {
+        let full = self.join(&self.read, requested, "read")?;
+        let refuse = || denied(&self.read, requested, "read");
+        match std::fs::canonicalize(&full) {
+            Ok(path) => {
+                self.inside(&self.read, &path, requested, "read")?;
+                return to_utf8(&path, requested);
             }
-            Err(err) => {
-                for ancestor in path.ancestors().skip(1) {
-                    if let Ok(canonical) = std::fs::canonicalize(ancestor) {
-                        self.inside(root, &canonical, requested, what)?;
-                        break;
-                    }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(refuse()),
+        }
+        let relative = full.strip_prefix(&self.read).map_err(|_| refuse())?;
+        let mut path = self.read.clone();
+        let mut missing = false;
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return Err(refuse());
+            };
+            path.push(name);
+            if !missing {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
+                    _ => return Err(refuse()),
                 }
-                if let Ok(meta) = std::fs::symlink_metadata(path)
-                    && meta.file_type().is_symlink()
-                    && let Ok(target) = std::fs::read_link(path)
-                {
-                    let resolved = if target.is_absolute() {
-                        target
-                    } else {
-                        path.parent().unwrap_or(root).join(target)
-                    };
-                    for ancestor in resolved.ancestors() {
-                        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
-                            self.inside(root, &canonical, requested, what)?;
-                            break;
-                        }
-                    }
-                }
-                Err(bad(format!("{requested}: {err}")))
             }
         }
+        if !missing {
+            return Err(refuse());
+        }
+        to_utf8(&path, requested)
     }
 
     fn join(&self, root: &Path, requested: &str, what: &str) -> Result<PathBuf, ProtocolError> {
-        if requested.is_empty() || requested.contains('\0') {
+        if requested.len() > 32768 || requested.is_empty() || requested.contains('\0') {
             return Err(bad(format!("`{requested}` is not a usable {what} path")));
         }
         let path = Path::new(requested);
@@ -164,12 +173,16 @@ impl Roots {
         if canonical.starts_with(root) {
             Ok(())
         } else {
-            Err(bad(format!(
-                "`{requested}` is outside the {what} root `{}`",
-                root.display()
-            )))
+            Err(denied(root, requested, what))
         }
     }
+}
+
+fn denied(root: &Path, requested: &str, what: &str) -> ProtocolError {
+    bad(format!(
+        "`{requested}` is outside the {what} root `{}` or unavailable",
+        root.display()
+    ))
 }
 
 fn to_utf8(path: &Path, requested: &str) -> Result<String, ProtocolError> {
@@ -244,6 +257,35 @@ mod tests {
         assert!(roots.read_path("dir/secret.svg").is_err());
         assert!(roots.write_path("dir/new.svg").is_err());
         assert!(roots.write_path("leaf.svg").is_err());
+    }
+
+    #[test]
+    fn stored_fonts_allow_only_missing_normal_suffixes() {
+        let (read, write, _) = dirs("missing-font");
+        let roots = Roots::new(&read, &write).unwrap();
+        assert_eq!(
+            Path::new(&roots.stored_font("fonts/missing.ttf").unwrap()),
+            roots.read_root().join("fonts/missing.ttf")
+        );
+        assert!(roots.stored_font("fonts/../../outside.ttf").is_err());
+        assert!(roots.read_path("fonts/missing.ttf").is_err());
+        assert!(roots.stored_font(&"a/".repeat(32768)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_intermediate_links_are_refused_consistently() {
+        let (read, write, outside) = dirs("dangling");
+        let roots = Roots::new(&read, &write).unwrap();
+        let target = outside.join("fonts");
+        std::os::unix::fs::symlink(&target, read.join("link")).unwrap();
+        let path = "link/a.ttf";
+        let before = roots.read_path(path).unwrap_err().to_string();
+        assert!(roots.stored_font(path).is_err());
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("a.ttf"), "x").unwrap();
+        assert_eq!(before, roots.read_path(path).unwrap_err().to_string());
+        assert!(roots.stored_font(path).is_err());
     }
 
     #[test]
