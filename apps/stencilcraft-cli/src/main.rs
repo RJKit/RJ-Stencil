@@ -7,6 +7,8 @@
 //! - `import --in FILE --out DOC` — SVG/DXF/CDR/CMX/HP-GL/PDF/EPS/AI vectors or a raster image to place
 //!   (`.studio` / `.studio3` Silhouette Studio documents are read by `crates/studio`)
 //! - `trace --in IMAGE|DOC --out DOC [options]` — trace a placed image into cut contours
+//! - `mail-merge --in TEMPLATE --csv DATA.csv --out DOC [--columns N] [--gap MM]` — one filled
+//!   copy of the template per CSV row (`{column}` placeholders in live text)
 //! - `mcp [--control PORT]` — MCP and legacy JSON-lines control on stdio (see docs/mcp.md);
 //!   with `--control`, requests are relayed to the running desktop app
 //! - `make-starter --out FILE` — write the canonical starter document
@@ -16,6 +18,7 @@
 
 mod cut;
 mod import;
+mod mail_merge;
 mod mcp_proxy;
 mod pipeline;
 mod run;
@@ -47,6 +50,7 @@ fn main() -> Result<(), String> {
         }
         Some("import") => import::import_command(&args[1..]),
         Some("trace") => import::trace_command(&args[1..]),
+        Some("mail-merge") => mail_merge::command(&args[1..]),
         Some("trace-image") => trace_image_command(&args[1..]),
         Some("print-cut") => print_cut_command(&args[1..]),
         Some("mcp") => mcp_command(&args[1..]),
@@ -85,9 +89,22 @@ fn mcp_command(args: &[String]) -> Result<(), String> {
     let mut port: Option<u16> = None;
     let mut read_root: Option<std::path::PathBuf> = None;
     let mut write_root: Option<std::path::PathBuf> = None;
+    let mut auth = craft_automation::args::ControlOptions::default();
     let mut i = 0;
     while i < args.len() {
         match args.get(i).map(String::as_str).unwrap_or("") {
+            flag if flag.starts_with("--control-token") => {
+                let mut rest = args[i + 1..].iter().cloned();
+                let before = rest.len();
+                if !auth
+                    .take_flag(flag, &mut rest)
+                    .map_err(|e| format!("mcp: {e}"))?
+                {
+                    return Err(format!("mcp: unknown argument {flag}"));
+                }
+                // `--flag value` consumed the next argument; `--flag=value` did not.
+                i += before - rest.len();
+            }
             "--control" => {
                 i += 1;
                 let value = args.get(i).ok_or("mcp: --control needs a port")?;
@@ -114,13 +131,16 @@ fn mcp_command(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: stencilcraft-cli mcp --automation-read-root DIR --automation-write-root DIR\n       stencilcraft-cli mcp --control PORT"
+                    "usage: stencilcraft-cli mcp --automation-read-root DIR --automation-write-root DIR\n       stencilcraft-cli mcp --control PORT [--control-token TOKEN | --control-token-file PATH]"
                 );
                 println!(
                     "      Without --control the server owns a headless session and only reads\n      files below the read root and writes files below the write root."
                 );
                 println!(
                     "      With --control PORT every request is relayed to the running app's\n      control socket, so agents drive the document that is open in the window."
+                );
+                println!(
+                    "      Pass the app's control token (printed at start when generated, or the\n      supplied token / token file) here, or through STENCILCRAFT_CONTROL_TOKEN\n      or STENCILCRAFT_CONTROL_TOKEN_FILE."
                 );
                 return Ok(());
             }
@@ -132,7 +152,19 @@ fn mcp_command(args: &[String]) -> Result<(), String> {
         Some(_) if read_root.is_some() || write_root.is_some() => {
             Err("mcp: --control takes no automation roots: the desktop app is not confined".into())
         }
-        Some(port) => mcp_proxy::run(port),
+        Some(port) => {
+            let names = craft_automation::args::EnvNames::for_app("STENCILCRAFT");
+            let auth = craft_automation::args::ControlOptions::resolve_tokens(auth, &names)
+                .map_err(|e| format!("mcp: {e}"))?;
+            let token = craft_automation::security::client_token(
+                auth.token.as_deref(),
+                auth.token_file.as_deref(),
+                &craft_automation::args::FlagNames::default(),
+                &names,
+            )
+            .map_err(|e| format!("mcp: {e}"))?;
+            mcp_proxy::run(port, &token)
+        }
         None => {
             let (Some(read), Some(write)) = (read_root, write_root) else {
                 return Err(
@@ -395,7 +427,12 @@ fn print_help() {
     println!(
         "      Export artwork and three registration marks for a manually aligned print/cut workflow."
     );
-    println!("  mcp [--control PORT]");
+    println!(
+        "{}",
+        mail_merge::USAGE.replace("usage: stencilcraft-cli ", "  ")
+    );
+    println!("  mcp --automation-read-root DIR --automation-write-root DIR");
+    println!("  mcp --control PORT [--control-token TOKEN | --control-token-file PATH]");
     println!("      MCP and legacy JSON-lines control on stdio (docs/mcp.md).");
     println!("      With --control, requests drive the document open in the desktop app.");
     println!("  cut --in FILE [--model ID] [--media …] [--bbox] [--out FILE] [--device DEV]");

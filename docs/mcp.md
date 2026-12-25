@@ -25,9 +25,7 @@ that resolves outside it (`..`, an absolute path, a symlink) is refused, for `do
 every export, save, tile and `machine.dry_run` path on write. A document can open with a missing
 font under the read root. Its saved outlines remain visible, but editing the text may require
 restoring the font. A dangling link in the font path is refused. The bridge
-(`--control`) takes no roots (passing root flags with `--control` is refused) and is not confined:
-it relays to the desktop app, whose control socket listens on `127.0.0.1` with no authentication
-(see below).
+(`--control`) refuses root flags. It connects to the desktop app with a per-launch token.
 The stdio server's session is headless. The desktop app's `--control` socket is different: it
 queues each request onto the UI thread and handles it against the engine behind the visible
 canvas, so `doc.summary` reports the open document, edits are undoable in the app, and the
@@ -36,8 +34,13 @@ window repaints. Requests are answered between frames, and only while the window
 forwarded to the app's `--control` socket instead of a private headless session, so an agent
 opening `stencilcraft-cli mcp --control …` in an MCP client edits the document the user can
 see. On that `--control` bridge, file paths refer to the desktop app's filesystem and tools can
-read and write files accessible to the process. The control socket listens on `127.0.0.1` only,
-but it has no authentication: keep it on a trusted machine and review what connected clients do.
+read and write files accessible to that process. The socket listens on `127.0.0.1` only.
+Every connection must sign in
+with a per-launch token before any request is read (the `auth` and `auth.challenge` frames of
+`craft-automation`). The app prints a generated token to stderr at startup. To supply a token, use
+`--control-token TOKEN`, `--control-token-file PATH` (created with mode 0600 when missing), or
+`STENCILCRAFT_CONTROL_TOKEN` / `STENCILCRAFT_CONTROL_TOKEN_FILE`. The bridge takes the same
+flags and variables and requires a token. Review the permissions of connected clients.
 
 The MCP tool names are `doc_open`, `doc_save`, `doc_summary`, `kerf_apply`, `export_svg`,
 `export_dxf`, `export_gcode`, `export_pdf`, `export_image`, `import_file`, `tile_run`,
@@ -48,7 +51,8 @@ and `machine_dry_run` (see [Cutting machines](#cutting-machines)), the replicate
 [Replicate and offset](#replicate-and-offset)), and the image tools `image_trace`,
 `image_remove_background`, `image_set_bounds`, `image_fit_board` and `image_remove` (see
 [Import and trace](#import-and-trace)), and the text tools `text_add`, `text_edit`,
-`text_to_outlines`, `text_ungroup`, `text_fonts` and `text_monogram` (see [Text](#text)). Their
+`text_to_outlines`, `text_ungroup`, `text_fonts`, `text_monogram` and `text_mail_merge` (see
+[Text](#text)). Their
 `export_dxf`, `export_gcode`, `tile_run`, `tile_preview`, `command_execute`, and the
 replicate/offset tools `shapes_replicate_side`, `shapes_replicate_array`,
 `shapes_replicate_fill`, `shapes_mirror_copy`, `shapes_rotate_copies` and `shapes_offset`
@@ -179,6 +183,7 @@ command and a `--command` for `stencilcraft-cli run`; editing commands are one u
 | `text.ungroup` / `text_ungroup` | `{id, to}` | `ShapesAdded` with every id (the first keeps `id`). `to: lines` makes one text object per line (straight text only); `letters` one per letter, each live text in its exact place (nudges, curve and path placement become its transform). |
 | `text.fonts` / `text_fonts` | `{query?}` | `{"Fonts": {families: [{family, styles, single_line}]}}`: the built-in single-line family first, then installed fonts and loaded font files whose name contains `query`. A query: not recorded. |
 | `text.monogram` / `text_monogram` | `{initials, font, size?, x, y, frame?, padding_mm?}` | `ShapesAdded` `[text, frame]`: 1–4 initials (live text) centred on `x, y`, with a built-in frame (`none`, `circle` (default), `square`, `diamond`, `scallop`) `padding_mm` (default 3) clear of them. |
+| `text.mail-merge` / `text_mail_merge` | `{csv, columns?, gap_mm?}` | `{"MailMerged": {rows, columns, ids, unmatched_placeholders, unused_columns}}`. One filled copy of the document per CSV data row, in a grid; see [Mail merge](#mail-merge). |
 
 Fields:
 
@@ -219,6 +224,46 @@ pathfinder) it no longer fits and `text.edit`/`text.ungroup` refuse instead of d
 edit: undo it, or keep the outlines with `text.to-outlines`. The same happens when the font
 the text was set in is no longer installed. Release Compound Path on a text shape makes plain
 paths.
+
+### Mail merge
+
+`text.mail-merge` (`crates/engine/src/text/mail_merge.rs`) treats the document as a template
+and replaces it with one filled copy per data row of a CSV, as one undo step.
+
+- **Template.** Every shape that is not hidden. Live text holds the placeholders; other
+  shapes, and live text no row changes, are copied as they are. Placed images and groups are
+  not copied. A copy joins the layers and operations of the shape it was made from, and a
+  filled text stays live text, laid out as `text.edit` would lay it out. A locked shape whose
+  text would change is an error.
+- **Placeholders.** `{`, a name, `}`. The name is 1 to 64 characters, none of them `{`, `}`
+  or a line break. It matches the column whose header is the same text after trimming
+  surrounding white space, without regard to letter case (`{ Name }` matches the header
+  `name`). `{{` is a literal `{` and `}}` a literal `}`. A placeholder that matches no column
+  stays as written and is listed in `unmatched_placeholders`; a brace that starts no
+  placeholder is ordinary text. A field's text goes in as it is, line breaks included, and
+  is not read for placeholders again.
+- **CSV.** `csv` is the text of the file (the caller reads it; the engine opens no file).
+  The first row with text is the header; each later row with text is one copy. Comma,
+  semicolon and tab delimiters are detected, and quoted fields may hold delimiters, line
+  breaks and doubled quotes. A short row ends in empty fields; fields past the last header
+  are ignored. Headers no placeholder uses are listed in `unused_columns`. Two headers with
+  the same name, a CSV with no data row, and a merge in which no placeholder matches a
+  column are errors, as is a row that would leave a text object empty.
+- **Grid.** The first copy stays where the template is and keeps its shape ids. Copies run
+  left to right, `columns` to a grid row, then down the page, `gap_mm` (default 5, 0 to
+  100000) apart. The cell is the bounds of the largest filled copy, so a long value does not
+  run into its neighbour. Without `columns`, as many copies go in a grid row as fit across
+  the board from the template's left edge (at least one). Copies may run past the bottom of
+  the board; the merge does not start a new page.
+- **Caps.** At most 4 MiB of CSV text, 1000 data rows, 100 columns, 2000 bytes in a field
+  and 10000 shapes across all copies. Input over a cap is an error and the document is
+  unchanged; nothing is cut short. An MCP request is also bound by the message size limit.
+- `ids` lists every shape of the copies, copy by copy, in template order.
+
+Headless: `stencilcraft-cli mail-merge --in TEMPLATE --csv DATA.csv --out DOC [--columns N]
+[--gap MM]` reads the file (UTF-8, UTF-16 with a byte order mark, else a legacy single-byte
+encoding) and prints the report. Placeholders that feed barcode objects, a page per row and
+a preview before the merge are not implemented.
 
 Legacy requests use one line in and one line out; logging goes to stderr only.
 

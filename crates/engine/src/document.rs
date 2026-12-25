@@ -2057,9 +2057,13 @@ fn original_operation_for_paste(
         .map(|o| o.id)
 }
 
-/// A fallback operation for pasting `op`: an unlocked, unclaimed operation with matching kind,
-/// settings and visibility, else a new unlocked copy of `op`.
-fn fallback_operation_for_paste(doc: &mut Document, op: &Operation, taken: &BTreeSet<u64>) -> u64 {
+/// A fallback operation for pasting or replicating `op`: an unlocked, unclaimed operation with
+/// matching kind, settings and visibility, else a new unlocked copy of `op`.
+pub(crate) fn fallback_operation_for_paste(
+    doc: &mut Document,
+    op: &Operation,
+    taken: &BTreeSet<u64>,
+) -> u64 {
     if let Some(o) = doc.operations.iter().find(|o| {
         !o.locked
             && !taken.contains(&o.id)
