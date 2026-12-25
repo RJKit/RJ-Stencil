@@ -515,15 +515,19 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            writeln!(stream, "{first}").unwrap();
-            // A second line sent straight behind the first must not be read as a request either.
-            writeln!(stream, r#"{{"id":2,"method":"doc.summary"}}"#).unwrap();
+            // Pipeline the two lines in one write before the server closes.
+            let second = r#"{"id":2,"method":"doc.summary"}"#;
+            stream.write_all(format!("{first}\n{second}\n").as_bytes()).unwrap();
             let mut reader = BufReader::new(stream);
             let mut reply = String::new();
             reader.read_line(&mut reply).unwrap();
             assert!(reply.contains("authentication required"), "reply: {reply}");
             let mut rest = String::new();
-            assert_eq!(reader.read_line(&mut rest).unwrap(), 0, "connection closes: {rest}");
+            // A close with unread pipelined bytes may produce RST instead of FIN.
+            let end = reader.read_line(&mut rest);
+            assert!(rest.is_empty() && (matches!(end, Ok(0)) ||
+                matches!(&end, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset)),
+                "expected connection close, got {end:?}: {rest}");
         }
         assert!(
             jobs.try_recv().is_none(),
@@ -852,10 +856,12 @@ mod tests {
             serde_json::json!({"id": 1, "method": CHALLENGE_METHOD, "params": {"clientNonce": client_nonce}})
         )
         .unwrap();
+        let bytes = craft_jsonrpc::read_line(&mut reader, MAX_REQUEST_BYTES)
+            .expect("bounded challenge")
+            .expect("challenge reply");
+        let challenge: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(challenge["ok"], true, "{challenge}");
         let mut reply = String::new();
-        reader.read_line(&mut reply).unwrap();
-        let challenge: serde_json::Value = serde_json::from_str(&reply).unwrap();
-        assert_eq!(challenge["ok"], true, "{reply}");
         let server_nonce = challenge["result"]["serverNonce"].as_str().unwrap();
         let server_proof = challenge["result"]["serverProof"].as_str().unwrap();
         assert!(proof_matches(
@@ -920,7 +926,7 @@ mod tests {
 
         // Trickle one byte every 35 ms without a newline so a per-read timeout would keep resetting.
         let writer = std::thread::spawn(move || {
-            for _ in 0..40 {
+            for _ in 0..100 {
                 if stream.write_all(b"{").is_err() {
                     break;
                 }
@@ -933,7 +939,9 @@ mod tests {
         let elapsed = started.elapsed();
         let _ = writer.join();
         assert!(
-            matches!(read_result, Ok(0)) || read_result.is_err(),
+            reply.is_empty()
+                && (matches!(read_result, Ok(0))
+                    || matches!(&read_result, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset)),
             "trickling client must be disconnected: {read_result:?}, {reply:?}"
         );
         assert!(

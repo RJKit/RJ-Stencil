@@ -1490,7 +1490,7 @@ fn parse_cli_args(args: &[std::ffi::OsString], nightly: bool) -> Result<CliActio
             }
             Some("-h" | "--help") => return Ok(CliAction::Help),
             Some(flag) if flag.starts_with("--control-token") => {
-                let mut rest = iter.by_ref().map(|v| v.to_string_lossy().into_owned());
+                let mut rest = iter.by_ref().map_while(|v| v.to_str().map(str::to_owned));
                 if !control_auth
                     .take_flag(flag, &mut rest)
                     .map_err(|e| e.to_string())?
@@ -15572,6 +15572,13 @@ profiles = [
         );
         assert!(parse_cli_args(&args(&["--control"]), false).is_err());
         assert!(parse_cli_args(&args(&["--control", "not-a-port"]), false).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut argv = args(&["--control", "7979", "--control-token-file"]);
+            argv.push(std::ffi::OsString::from_vec(vec![0xff]));
+            assert!(parse_cli_args(&argv, false).is_err());
+        }
 
         let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let CliAction::Run {

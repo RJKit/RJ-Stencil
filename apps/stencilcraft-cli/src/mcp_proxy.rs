@@ -391,7 +391,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let trickle_err = run_sign_in_against(Duration::from_millis(150), |mut stream| {
-            for _ in 0..30 {
+            for _ in 0..100 {
                 if stream.write_all(b"{").is_err() {
                     break;
                 }
