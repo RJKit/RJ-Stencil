@@ -336,6 +336,13 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
     run off the UI thread behind a cancelable progress line. Missing (Phase 4): travel and
     order animation, pass stepping, tabs/overcut/focus overlays, a time estimate and
     machine extents.
+52. **Mail merge**: `text.mail-merge` fills `{column}` placeholders in live text from a CSV
+    and lays one copy per row in a grid (File › Mail Merge…, `stencilcraft-cli mail-merge`,
+    MCP `text_mail_merge`). Remaining: a dialog that previews the merge and sets the columns
+    and gap (the menu entry uses the command's defaults); a page per row, or a new page when
+    the grid runs past the board; placeholders that feed barcode objects; copying placed
+    images and groups with the template; a way to pick part of the document as the
+    template; and the MCP tool takes the CSV text, not a file path.
 
 The menu-bar placement and proposed engine command for each of these is in
 [`menu-map.md`](menu-map.md).

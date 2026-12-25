@@ -44,6 +44,7 @@ pub(crate) fn action_available(action: Action) -> bool {
             | Action::ExportGcode
             | Action::ExportTiledSvg
             | Action::ImportVector(_)
+            | Action::MailMerge
             | Action::SaveSelectionAs
             | Action::ShowSend
             | Action::DryRun
