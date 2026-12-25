@@ -203,18 +203,18 @@ fn table(csv: &str) -> Result<Table, EngineError> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut failure: Option<EngineError> = None;
     craft_csv::parse_records(csv, delimiter, '"', MAX_COLUMNS + 1, |mut record| {
+        if record.len() > MAX_COLUMNS {
+            failure = Some(invalid(
+                NAME,
+                format!("the CSV has more than {MAX_COLUMNS} columns"),
+            ));
+            return false;
+        }
         if record.iter().all(|field| field.trim().is_empty()) {
             return true;
         }
         let row = rows.len() + 1;
         let Some(names) = &headers else {
-            if record.len() > MAX_COLUMNS {
-                failure = Some(invalid(
-                    NAME,
-                    format!("the CSV has more than {MAX_COLUMNS} columns"),
-                ));
-                return false;
-            }
             if record.iter().any(|field| field.len() > MAX_FIELD_BYTES) {
                 failure = Some(invalid(
                     NAME,
@@ -232,8 +232,6 @@ fn table(csv: &str) -> Result<Table, EngineError> {
             ));
             return false;
         }
-        // Fields past the last header have no name to be asked for by.
-        record.resize(names.len(), String::new());
         if let Some(column) = record.iter().position(|f| f.len() > MAX_FIELD_BYTES) {
             failure = Some(invalid(
                 NAME,
@@ -244,6 +242,8 @@ fn table(csv: &str) -> Result<Table, EngineError> {
             ));
             return false;
         }
+        // Fields past the last header have no name to be asked for by.
+        record.resize(names.len(), String::new());
         rows.push(record);
         true
     });

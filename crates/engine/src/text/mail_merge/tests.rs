@@ -464,3 +464,14 @@ fn locked_text_is_refused_only_when_some_row_changes_its_text() {
     assert!(err.contains("locked"), "{err}");
     assert_eq!(engine.doc, before);
 }
+
+#[test]
+fn unnamed_fields_are_checked_before_being_discarded() {
+    let csv = "name,seat\nAda,A1,";
+    assert!(table(&format!("{csv}{}", "x".repeat(MAX_FIELD_BYTES + 1))).is_err());
+    assert!(table(&format!("{csv}{}", "x,".repeat(MAX_COLUMNS))).is_err());
+    assert_eq!(
+        table(&format!("{csv}extra")).unwrap().rows[0],
+        ["Ada", "A1"]
+    );
+}

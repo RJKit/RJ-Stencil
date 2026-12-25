@@ -38,7 +38,10 @@ impl StencilApp {
         match result {
             Ok(Effect::MailMerged(report)) => {
                 self.status = merge_status(&report, &file);
-                self.set_selection(report.ids);
+                // The report already lists every copy, including group members.
+                self.select_exact(report.ids);
+                self.selected_images.clear();
+                self.selected_image = None;
             }
             Ok(_) => {}
             Err(error) => {
