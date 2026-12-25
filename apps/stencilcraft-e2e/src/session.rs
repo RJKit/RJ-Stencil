@@ -1,11 +1,15 @@
 //! A headless Weston, the app on it and the control connection, torn down on drop.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use craft_automation::security::{
+    AUTH_METHOD, AuthDeadlineStream, CHALLENGE_METHOD, LineRead, MAX_REQUEST_BYTES, ProofRole,
+    generate_nonce, handshake_proof, proof_matches, read_bounded_line,
+};
 use serde_json::{Value, json};
 
 /// Why a session could not start. `Missing` is a machine without Weston or a software Vulkan driver:
@@ -132,8 +136,10 @@ impl Session {
             std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| fail(e.to_string()))?;
         }
-        // The placeholder is spawned before Weston so a session that cannot start leaves no
-        // process behind: nothing has run yet when it fails.
+        // Generate the control token and placeholder before spawning Weston so any startup
+        // failure leaves no running Weston process behind.
+        let token =
+            craft_automation::security::generate_token().map_err(|e| fail(e.to_string()))?;
         let placeholder = Command::new("true")
             .spawn()
             .map_err(|e| fail(format!("placeholder: {e}")))?;
@@ -156,7 +162,7 @@ impl Session {
             weston,
             app: placeholder,
             port: 0,
-            token: craft_automation::security::generate_token().map_err(|e| fail(e.to_string()))?,
+            token,
             dir: dir.clone(),
         };
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -244,35 +250,7 @@ impl Session {
 
     /// One control request; the `result` of an `ok` reply, or the error text.
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).map_err(|e| e.to_string())?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .map_err(|e| e.to_string())?;
-        let auth = json!({"id": 0, "method": "auth", "params": {"token": self.token}});
-        let line = auth.to_string()
-            + "\n"
-            + &json!({"id": 1, "method": method, "params": params}).to_string()
-            + "\n";
-        stream
-            .write_all(line.as_bytes())
-            .map_err(|e| e.to_string())?;
-        let mut reader = BufReader::new(stream);
-        let mut reply = String::new();
-        reader.read_line(&mut reply).map_err(|e| e.to_string())?;
-        if !reply.contains("\"authenticated\":true") {
-            return Err(format!("the app refused the control token: {reply}"));
-        }
-        reply.clear();
-        reader.read_line(&mut reply).map_err(|e| e.to_string())?;
-        let reply: Value = serde_json::from_str(&reply).map_err(|e| format!("{e}: {reply}"))?;
-        if reply.get("ok").and_then(Value::as_bool) == Some(true) {
-            Ok(reply.get("result").cloned().unwrap_or(Value::Null))
-        } else {
-            Err(reply
-                .get("error")
-                .and_then(Value::as_str)
-                .map_or_else(|| reply.to_string(), str::to_owned))
-        }
+        call_control(self.port, &self.token, method, params)
     }
 
     /// Queues pointer/key events and waits until egui has taken them all.
@@ -304,6 +282,94 @@ impl Session {
         self.call("app.screenshot", json!({"path": path}))
             .map(|_| ())
             .map_err(|error| format!("screenshot {}: {error}", path.display()))
+    }
+}
+
+/// Maximum control response size read by the e2e runner (matches `craft-jsonrpc` default).
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Runs one control request over `127.0.0.1:port` using the mutual challenge handshake.
+fn call_control(port: u16, token: &str, method: &str, params: Value) -> Result<Value, String> {
+    let timeout = Duration::from_secs(20);
+    let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+    writer
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(AuthDeadlineStream::new(stream, timeout));
+    let client_nonce = generate_nonce().map_err(|e| e.to_string())?;
+
+    let send_recv = |writer: &mut TcpStream,
+                     reader: &mut BufReader<AuthDeadlineStream>,
+                     frame: &Value,
+                     max_bytes: usize|
+     -> Result<Value, String> {
+        writeln!(writer, "{frame}").map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+        let mut reply = String::new();
+        match read_bounded_line(reader, &mut reply, max_bytes).map_err(|e| e.to_string())? {
+            LineRead::Line => {
+                serde_json::from_str(reply.trim_end()).map_err(|e| format!("{e}: {reply}"))
+            }
+            LineRead::TooLong => Err("control reply exceeded size limit".into()),
+            LineRead::Eof => Err("control socket closed without replying".into()),
+        }
+    };
+
+    let challenge = send_recv(
+        &mut writer,
+        &mut reader,
+        &json!({"id": 0, "method": CHALLENGE_METHOD, "params": {"clientNonce": client_nonce}}),
+        MAX_REQUEST_BYTES,
+    )?;
+    if challenge.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(format!(
+            "the app refused the control challenge: {challenge}"
+        ));
+    }
+    let server_nonce = challenge["result"]["serverNonce"].as_str().unwrap_or("");
+    let server_proof = challenge["result"]["serverProof"].as_str().unwrap_or("");
+    if !proof_matches(
+        token,
+        ProofRole::Server,
+        &client_nonce,
+        server_nonce,
+        server_proof,
+    ) {
+        return Err("the app did not prove it holds the control token".into());
+    }
+    let proof = handshake_proof(token, ProofRole::Client, &client_nonce, server_nonce)
+        .map_err(|e| e.to_string())?;
+    let auth = send_recv(
+        &mut writer,
+        &mut reader,
+        &json!({"id": 0, "method": AUTH_METHOD, "params": {"proof": proof}}),
+        MAX_REQUEST_BYTES,
+    )?;
+    if auth.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("the app refused the control token: {auth}"));
+    }
+    reader
+        .get_mut()
+        .authenticated()
+        .map_err(|e| e.to_string())?;
+    writer
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+
+    let reply = send_recv(
+        &mut writer,
+        &mut reader,
+        &json!({"id": 1, "method": method, "params": params}),
+        MAX_RESPONSE_BYTES,
+    )?;
+    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(reply.get("result").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(reply
+            .get("error")
+            .and_then(Value::as_str)
+            .map_or_else(|| reply.to_string(), str::to_owned))
     }
 }
 
@@ -378,5 +444,62 @@ mod tests {
         assert!(document_not_loaded(FILE, &summary).is_some());
         let same_board = json!({"board": [100.0, 150.0], "layers": 1, "operations": 1});
         assert!(document_not_loaded(FILE, &same_board).is_some());
+    }
+
+    #[test]
+    fn call_control_uses_mutual_challenge_handshake() {
+        use craft_automation::security::{AuthStep, ServerHandshake};
+        use std::io::BufRead;
+
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for response in [
+                json!({"id": 1, "ok": true, "result": {"shapes": 2}}),
+                json!({"id": 1, "ok": false, "error": "bad params"}),
+            ] {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut out = stream;
+                let mut handshake = ServerHandshake::new();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    let (reply, step) = handshake.reply(line.trim(), TOKEN);
+                    writeln!(out, "{reply}").unwrap();
+                    match step {
+                        AuthStep::Authenticated => break,
+                        AuthStep::Challenged => {}
+                        AuthStep::Rejected => panic!("unexpected reject: {reply}"),
+                    }
+                }
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                writeln!(out, "{response}").unwrap();
+            }
+            // Third connection: pretend to be an imposter without the token.
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut out = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let bogus = "cd".repeat(32);
+            writeln!(
+                out,
+                "{}",
+                json!({"id": 0, "ok": true, "result": {"serverNonce": bogus, "serverProof": bogus}})
+            )
+            .unwrap();
+        });
+
+        let ok = call_control(port, TOKEN, "doc.summary", json!({})).unwrap();
+        assert_eq!(ok["shapes"], 2);
+        let err = call_control(port, TOKEN, "doc.summary", json!({})).unwrap_err();
+        assert_eq!(err, "bad params");
+        let imposter = call_control(port, TOKEN, "doc.summary", json!({})).unwrap_err();
+        assert!(imposter.contains("did not prove"), "{imposter}");
+        server.join().unwrap();
     }
 }

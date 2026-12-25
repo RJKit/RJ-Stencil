@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 use craft_automation::security::{
-    AUTH_DEADLINE, AuthStep, ConnectionLimiter, MAX_CONNECTIONS, MAX_REQUEST_BYTES,
-    ServerHandshake, repeat_auth_reply,
+    AUTH_DEADLINE, AuthDeadlineStream, AuthStep, ConnectionLimiter, IO_TIMEOUT, MAX_CONNECTIONS,
+    MAX_REQUEST_BYTES, ServerHandshake, repeat_auth_reply,
 };
 use stencilcraft_doc::Document;
 
@@ -113,15 +113,27 @@ impl Jobs {
 /// the cutter. At most [`MAX_CONNECTIONS`] connections are served at once.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn serve(port: u16, token: String, notify: impl Fn() + Send + Sync + 'static) -> Option<Jobs> {
-    serve_with_timeout(port, token, REQUEST_TIMEOUT, notify)
+    serve_with_deadlines(port, token, REQUEST_TIMEOUT, AUTH_DEADLINE, notify)
 }
 
 /// [`serve`] with a chosen wait for the UI thread (tests use a short one).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn serve_with_timeout(
     port: u16,
     token: String,
     timeout: Duration,
+    notify: impl Fn() + Send + Sync + 'static,
+) -> Option<Jobs> {
+    serve_with_deadlines(port, token, timeout, AUTH_DEADLINE, notify)
+}
+
+/// [`serve`] with chosen UI-wait and handshake deadlines.
+#[cfg(not(target_arch = "wasm32"))]
+fn serve_with_deadlines(
+    port: u16,
+    token: String,
+    timeout: Duration,
+    auth_deadline: Duration,
     notify: impl Fn() + Send + Sync + 'static,
 ) -> Option<Jobs> {
     let address = format!("127.0.0.1:{port}");
@@ -145,6 +157,7 @@ fn serve_with_timeout(
             match incoming {
                 Ok(mut stream) => {
                     let Some(permit) = limiter.try_acquire() else {
+                        let _ = stream.set_write_timeout(Some(auth_deadline.min(IO_TIMEOUT)));
                         let _ = writeln!(
                             stream,
                             "{}",
@@ -160,6 +173,7 @@ fn serve_with_timeout(
                         Arc::clone(&token),
                         permit,
                         timeout,
+                        auth_deadline,
                     );
                 }
                 Err(e) => {
@@ -200,19 +214,17 @@ fn classic_inventory(value: &serde_json::Value) -> bool {
 
 /// Reads frames until the connection has authenticated with `token`. Nothing but the
 /// handshake is answered before that, a line is capped at [`MAX_REQUEST_BYTES`], and the
-/// whole sign-in must finish within [`AUTH_DEADLINE`]. `false`: the connection must close.
+/// whole sign-in must finish before `reader`'s [`AuthDeadlineStream`] deadline expires, even
+/// if the client trickles bytes slowly. `false`: the connection must close.
 #[cfg(not(target_arch = "wasm32"))]
-fn authenticate(reader: &mut BufReader<TcpStream>, out: &mut TcpStream, token: &str) -> bool {
-    let started = Instant::now();
+fn authenticate(
+    reader: &mut BufReader<AuthDeadlineStream>,
+    out: &mut TcpStream,
+    token: &str,
+) -> bool {
     let mut handshake = ServerHandshake::new();
     let mut line = String::new();
     loop {
-        let Some(left) = AUTH_DEADLINE.checked_sub(started.elapsed()) else {
-            return false;
-        };
-        if out.set_read_timeout(Some(left)).is_err() {
-            return false;
-        }
         match craft_automation::security::read_bounded_line(reader, &mut line, MAX_REQUEST_BYTES) {
             Ok(craft_automation::security::LineRead::Line) => {}
             _ => return false,
@@ -222,7 +234,10 @@ fn authenticate(reader: &mut BufReader<TcpStream>, out: &mut TcpStream, token: &
             return false;
         }
         match step {
-            AuthStep::Authenticated => return out.set_read_timeout(None).is_ok(),
+            AuthStep::Authenticated => {
+                return reader.get_mut().authenticated().is_ok()
+                    && out.set_write_timeout(Some(IO_TIMEOUT)).is_ok();
+            }
             AuthStep::Challenged => {}
             AuthStep::Rejected => return false,
         }
@@ -230,6 +245,7 @@ fn authenticate(reader: &mut BufReader<TcpStream>, out: &mut TcpStream, token: &
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
     stream: TcpStream,
     jobs: Sender<Job>,
@@ -238,18 +254,25 @@ fn handle_connection(
     token: Arc<str>,
     permit: craft_automation::security::ConnectionPermit,
     timeout: Duration,
+    auth_deadline: Duration,
 ) {
     std::thread::spawn(move || {
         // Held for the life of the connection: dropping it frees the slot.
         let _permit = permit;
         let mut reader = BufReader::new(match stream.try_clone() {
-            Ok(s) => s,
+            Ok(s) => AuthDeadlineStream::new(s, auth_deadline),
             Err(e) => {
                 eprintln!("control: clone failed: {e}");
                 return;
             }
         });
         let mut out = stream;
+        if out
+            .set_write_timeout(Some(auth_deadline.min(IO_TIMEOUT)))
+            .is_err()
+        {
+            return;
+        }
         if !authenticate(&mut reader, &mut out, &token) {
             return;
         }
@@ -807,5 +830,162 @@ mod tests {
         assert!(received.contains("\"id\""), "request line: {received}");
         let response = client.join().expect("client thread");
         assert!(response.contains("\"ok\":true"), "response: {response}");
+    }
+
+    #[test]
+    fn challenge_handshake_authenticates_and_rejects_repeat_auth() {
+        use craft_automation::security::{
+            AUTH_METHOD, CHALLENGE_METHOD, ProofRole, generate_nonce, handshake_proof,
+            proof_matches,
+        };
+        let jobs = serve(0, TOKEN.into(), || {}).expect("bind");
+        let mut stream = TcpStream::connect(("127.0.0.1", jobs.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+        let client_nonce = generate_nonce().unwrap();
+        writeln!(
+            stream,
+            "{}",
+            serde_json::json!({"id": 1, "method": CHALLENGE_METHOD, "params": {"clientNonce": client_nonce}})
+        )
+        .unwrap();
+        let mut reply = String::new();
+        reader.read_line(&mut reply).unwrap();
+        let challenge: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(challenge["ok"], true, "{reply}");
+        let server_nonce = challenge["result"]["serverNonce"].as_str().unwrap();
+        let server_proof = challenge["result"]["serverProof"].as_str().unwrap();
+        assert!(proof_matches(
+            TOKEN,
+            ProofRole::Server,
+            &client_nonce,
+            server_nonce,
+            server_proof
+        ));
+
+        let proof = handshake_proof(TOKEN, ProofRole::Client, &client_nonce, server_nonce).unwrap();
+        writeln!(
+            stream,
+            "{}",
+            serde_json::json!({"id": 2, "method": AUTH_METHOD, "params": {"proof": proof}})
+        )
+        .unwrap();
+        reply.clear();
+        reader.read_line(&mut reply).unwrap();
+        assert!(reply.contains("\"authenticated\":true"), "{reply}");
+
+        // A repeat auth or challenge after sign-in gets "already authenticated" without reaching the editor.
+        writeln!(
+            stream,
+            r#"{{"id":3,"method":"auth","params":{{"token":"{TOKEN}"}}}}"#
+        )
+        .unwrap();
+        reply.clear();
+        reader.read_line(&mut reply).unwrap();
+        assert!(reply.contains("already authenticated"), "{reply}");
+        assert!(jobs.try_recv().is_none());
+
+        // Normal requests still work on the same connection afterward.
+        writeln!(stream, r#"{{"id":4,"method":"doc.summary"}}"#).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let job = loop {
+            if let Some(job) = jobs.try_recv() {
+                break job;
+            }
+            assert!(Instant::now() < deadline, "request was not queued");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        job.reply
+            .send(r#"{"id":4,"ok":true,"result":{}}"#.to_string())
+            .unwrap();
+        reply.clear();
+        reader.read_line(&mut reply).unwrap();
+        assert!(reply.contains("\"id\":4"), "{reply}");
+    }
+
+    #[test]
+    fn slow_trickle_handshake_closes_at_auth_deadline() {
+        let auth_deadline = Duration::from_millis(150);
+        let jobs = serve_with_deadlines(0, TOKEN.into(), REQUEST_TIMEOUT, auth_deadline, || {})
+            .expect("bind");
+        let started = Instant::now();
+        let mut stream = TcpStream::connect(("127.0.0.1", jobs.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+        // Trickle one byte every 35 ms without a newline so a per-read timeout would keep resetting.
+        let writer = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if stream.write_all(b"{").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        });
+
+        let mut reply = String::new();
+        let read_result = reader.read_line(&mut reply);
+        let elapsed = started.elapsed();
+        let _ = writer.join();
+        assert!(
+            matches!(read_result, Ok(0)) || read_result.is_err(),
+            "trickling client must be disconnected: {read_result:?}, {reply:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "trickling client held slot past auth deadline: {elapsed:?}"
+        );
+        assert!(jobs.try_recv().is_none());
+    }
+
+    #[test]
+    fn connection_limit_rejects_excess_and_recovers_when_slot_frees() {
+        let jobs = serve(0, TOKEN.into(), || {}).expect("bind");
+        let port = jobs.port();
+        let mut held: Vec<(TcpStream, BufReader<TcpStream>)> =
+            (0..MAX_CONNECTIONS).map(|_| signed_in(port)).collect();
+
+        // The next connection past MAX_CONNECTIONS is refused immediately.
+        let excess = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        excess
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut excess_reader = BufReader::new(excess);
+        let mut reply = String::new();
+        excess_reader.read_line(&mut reply).unwrap();
+        assert!(reply.contains("connection limit reached"), "{reply}");
+        let mut eof = String::new();
+        assert_eq!(excess_reader.read_line(&mut eof).unwrap(), 0);
+
+        // Dropping one held connection releases its permit so a new client can sign in.
+        held.pop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let _ = writeln!(
+                stream,
+                r#"{{"id":0,"method":"auth","params":{{"token":"{TOKEN}"}}}}"#
+            );
+            let mut ack = String::new();
+            let _ = reader.read_line(&mut ack);
+            if ack.contains("\"authenticated\":true") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "freed connection slot never became available: {ack}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(held);
     }
 }

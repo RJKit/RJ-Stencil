@@ -1543,6 +1543,29 @@ fn export_status(base: &str, warnings: &[String]) -> String {
     }
 }
 
+/// Resolves and validates the desktop control token when `--control PORT` is enabled.
+/// Uses the supplied token or token file (from CLI flags or `STENCILCRAFT_CONTROL_TOKEN[_FILE]`),
+/// or generates a fresh token and logs the startup notice to stderr.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_control_token(
+    control_port: Option<u16>,
+    control_auth: craft_automation::args::ControlOptions,
+) -> Result<Option<String>, String> {
+    let Some(port) = control_port else {
+        return Ok(None);
+    };
+    let names = craft_automation::args::EnvNames::for_app("STENCILCRAFT");
+    let mut options = craft_automation::args::ControlOptions::resolve_tokens(control_auth, &names)
+        .map_err(|e| e.to_string())?;
+    options.port = Some(port);
+    options
+        .check(&craft_automation::args::FlagNames::default(), &names)
+        .map_err(|e| e.to_string())?;
+    let token = options.server_token().map_err(|e| e.to_string())?;
+    eprintln!("stencilcraft: {}", options.token_notice(&token));
+    Ok(Some(token))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), String> {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -1611,22 +1634,7 @@ fn main() -> Result<(), String> {
         };
     // The control socket takes commands that read and write files and drive the cutter, so it
     // always has a token: the one given (flag or STENCILCRAFT_CONTROL_TOKEN[_FILE]) or a fresh one.
-    let control = match control_port {
-        None => None,
-        Some(port) => {
-            let names = craft_automation::args::EnvNames::for_app("STENCILCRAFT");
-            let mut options =
-                craft_automation::args::ControlOptions::resolve_tokens(control_auth, &names)
-                    .map_err(|e| e.to_string())?;
-            options.port = Some(port);
-            options
-                .check(&craft_automation::args::FlagNames::default(), &names)
-                .map_err(|e| e.to_string())?;
-            let token = options.server_token().map_err(|e| e.to_string())?;
-            eprintln!("stencilcraft: {}", options.token_notice(&token));
-            Some(token)
-        }
-    };
+    let control = resolve_control_token(control_port, control_auth)?;
 
     let mut session = nightly_session::shared();
     let mut previous_unclean = false;
@@ -15564,6 +15572,85 @@ profiles = [
         );
         assert!(parse_cli_args(&args(&["--control"]), false).is_err());
         assert!(parse_cli_args(&args(&["--control", "not-a-port"]), false).is_err());
+
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let CliAction::Run {
+            control_port,
+            control_auth,
+            open_path,
+        } = parse_cli_args(
+            &args(&[
+                "--control",
+                "7979",
+                "--control-token",
+                token,
+                "cut.stencilcraft",
+            ]),
+            false,
+        )
+        .expect("control token flag")
+        else {
+            panic!("expected Run action");
+        };
+        assert_eq!(control_port, Some(7979));
+        assert_eq!(control_auth.token.as_deref(), Some(token));
+        assert_eq!(open_path.as_deref(), Some("cut.stencilcraft"));
+        assert_eq!(
+            resolve_control_token(None, control_auth.clone()).expect("no port returns None"),
+            None
+        );
+        if std::env::var_os("STENCILCRAFT_CONTROL_TOKEN_FILE").is_none() {
+            assert_eq!(
+                resolve_control_token(control_port, control_auth).expect("supplied token"),
+                Some(token.to_string())
+            );
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("sc-control-token-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let token_file = dir.join("ctl.token");
+        let file_arg = format!("--control-token-file={}", token_file.display());
+        let CliAction::Run {
+            control_port,
+            control_auth: file_auth,
+            ..
+        } = parse_cli_args(&args(&["--control", "7979", &file_arg]), false)
+            .expect("token file flag")
+        else {
+            panic!("expected Run action");
+        };
+        assert_eq!(file_auth.token_file.as_deref(), Some(token_file.as_path()));
+        if std::env::var_os("STENCILCRAFT_CONTROL_TOKEN").is_none() {
+            let created = resolve_control_token(control_port, file_auth.clone())
+                .expect("creates token file")
+                .expect("token returned");
+            assert_eq!(created.len(), 64);
+            let reread = resolve_control_token(control_port, file_auth)
+                .expect("reads existing token file")
+                .expect("token returned");
+            assert_eq!(reread, created);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Both token and token file conflict when --control is set.
+        let CliAction::Run {
+            control_port,
+            control_auth: both,
+            ..
+        } = parse_cli_args(
+            &args(&["--control", "7979", "--control-token", token, &file_arg]),
+            false,
+        )
+        .expect("parses both flags")
+        else {
+            panic!("expected Run action");
+        };
+        assert!(resolve_control_token(control_port, both).is_err());
+
+        // Unknown --control-token* option and missing value fail cleanly.
+        assert!(parse_cli_args(&args(&["--control-token-extra", "x"]), false).is_err());
+        assert!(parse_cli_args(&args(&["--control-token"]), false).is_err());
     }
 
     #[test]

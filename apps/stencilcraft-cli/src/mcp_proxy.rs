@@ -6,12 +6,13 @@
 //! document) and the reply comes back on stdout. Without it, `mcp` keeps its own
 //! headless session.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
 use craft_automation::security::{
-    AUTH_METHOD, CHALLENGE_METHOD, ProofRole, generate_nonce, handshake_proof, proof_matches,
+    AUTH_METHOD, AuthDeadlineStream, CHALLENGE_METHOD, IO_TIMEOUT, LineRead, MAX_REQUEST_BYTES,
+    ProofRole, generate_nonce, handshake_proof, proof_matches, read_bounded_line,
 };
 
 /// How long the app has to answer the sign-in.
@@ -69,7 +70,7 @@ fn forward(
     let mut writer = stream
         .try_clone()
         .map_err(|e| format!("desktop control socket: {e}"))?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(AuthDeadlineStream::new(stream, SIGN_IN_TIMEOUT));
     sign_in(&mut writer, &mut reader, token)?;
     writer
         .write_all(format!("{line}\n").as_bytes())
@@ -95,14 +96,17 @@ fn forward(
 
 /// The challenge handshake: the token never crosses the socket, and the app proves it holds
 /// the token before the proof of ours is sent, so a process that merely took the port learns
-/// nothing.
+/// nothing. Both rounds share the [`SIGN_IN_TIMEOUT`] deadline via [`AuthDeadlineStream`] and
+/// bound each reply to [`MAX_REQUEST_BYTES`].
 fn sign_in(
     writer: &mut TcpStream,
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<AuthDeadlineStream>,
     token: &str,
 ) -> Result<(), String> {
     let io = |e: std::io::Error| format!("desktop control socket: {e}");
-    writer.set_read_timeout(Some(SIGN_IN_TIMEOUT)).map_err(io)?;
+    writer
+        .set_write_timeout(Some(SIGN_IN_TIMEOUT))
+        .map_err(io)?;
     let client_nonce = generate_nonce().map_err(|e| e.to_string())?;
     let mut round_trip = |method: &str,
                           params: serde_json::Value|
@@ -111,7 +115,15 @@ fn sign_in(
         writeln!(writer, "{request}").map_err(io)?;
         writer.flush().map_err(io)?;
         let mut reply = String::new();
-        reader.read_line(&mut reply).map_err(io)?;
+        match read_bounded_line(reader, &mut reply, MAX_REQUEST_BYTES).map_err(io)? {
+            LineRead::Line => {}
+            LineRead::TooLong => {
+                return Err("desktop control socket: sign-in reply exceeded the size limit".into());
+            }
+            LineRead::Eof => {
+                return Err("desktop control socket: the app did not answer the sign-in".into());
+            }
+        }
         let reply: serde_json::Value = serde_json::from_str(reply.trim_end()).map_err(|_| {
             "desktop control socket: the app did not answer the sign-in".to_string()
         })?;
@@ -119,10 +131,16 @@ fn sign_in(
             Ok(reply.get("result").cloned().unwrap_or_default())
         } else {
             let why = reply.get("error").and_then(serde_json::Value::as_str);
-            Err(format!(
-                "desktop control socket refused the sign-in: {} (the app prints its control token at start; pass it with --control-token or --control-token-file)",
-                why.unwrap_or("no reason given")
-            ))
+            let reason = why.unwrap_or("no reason given");
+            if why == Some("authentication required") {
+                Err(format!(
+                    "desktop control socket refused the sign-in: {reason} (pass the generated token printed at app start, the supplied token, or the token file via --control-token / --control-token-file)"
+                ))
+            } else {
+                Err(format!(
+                    "desktop control socket refused the sign-in: {reason}"
+                ))
+            }
         }
     };
     let challenge = round_trip(
@@ -149,8 +167,10 @@ fn sign_in(
     let proof = handshake_proof(token, ProofRole::Client, &client_nonce, &server_nonce)
         .map_err(|e| e.to_string())?;
     round_trip(AUTH_METHOD, serde_json::json!({"proof": proof}))?;
-    // Requests wait for the app's own deadline, not the sign-in's.
+    // Lift the sign-in deadline; tool requests (e.g. hardware cuts) wait for the app's own deadline.
+    reader.get_mut().authenticated().map_err(io)?;
     writer.set_read_timeout(None).map_err(io)?;
+    writer.set_write_timeout(Some(IO_TIMEOUT)).map_err(io)?;
     Ok(())
 }
 
@@ -282,5 +302,111 @@ mod tests {
         assert_eq!(value[0]["id"], "a");
         assert_eq!(value[1]["id"], 2);
         assert_eq!(value[0]["error"]["code"], -32000);
+    }
+
+    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn run_sign_in_against(
+        deadline: Duration,
+        responder: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> Result<(), String> {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // Drain the client's challenge frame first so closing the socket sends FIN, not RST.
+            let mut incoming = BufReader::new(stream.try_clone().unwrap());
+            let mut req = String::new();
+            let _ = incoming.read_line(&mut req);
+            responder(stream);
+        });
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(AuthDeadlineStream::new(stream, deadline));
+        let result = sign_in(&mut writer, &mut reader, TEST_TOKEN);
+        drop(writer);
+        drop(reader);
+        let _ = server.join();
+        result
+    }
+
+    #[test]
+    fn sign_in_rejects_oversized_reply_without_unbounded_allocation() {
+        let err = run_sign_in_against(Duration::from_secs(5), |mut stream| {
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut sent = 0;
+            while sent <= MAX_REQUEST_BYTES + chunk.len() {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                sent += chunk.len();
+            }
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            // Keep the socket alive until the client drops it after observing TooLong.
+            let mut sink = [0u8; 16];
+            let _ = std::io::Read::read(&mut stream, &mut sink);
+        })
+        .unwrap_err();
+        assert!(err.contains("exceeded the size limit"), "{err}");
+    }
+
+    #[test]
+    fn sign_in_refusal_hints_token_only_on_authentication_required() {
+        let limit_err = run_sign_in_against(Duration::from_secs(5), |mut stream| {
+            let _ = writeln!(
+                stream,
+                r#"{{"id":null,"ok":false,"error":"connection limit reached"}}"#
+            );
+        })
+        .unwrap_err();
+        assert!(
+            limit_err.contains("connection limit reached"),
+            "{limit_err}"
+        );
+        assert!(
+            !limit_err.contains("--control-token"),
+            "non-auth refusal must not suggest token flags: {limit_err}"
+        );
+
+        let auth_err = run_sign_in_against(Duration::from_secs(5), |mut stream| {
+            let _ = writeln!(
+                stream,
+                r#"{{"id":1,"ok":false,"error":"authentication required"}}"#
+            );
+        })
+        .unwrap_err();
+        assert!(auth_err.contains("authentication required"), "{auth_err}");
+        assert!(auth_err.contains("--control-token"), "{auth_err}");
+    }
+
+    #[test]
+    fn sign_in_reports_eof_and_enforces_deadline_across_trickle() {
+        let eof_err = run_sign_in_against(Duration::from_secs(5), |stream| {
+            drop(stream);
+        })
+        .unwrap_err();
+        assert!(eof_err.contains("did not answer the sign-in"), "{eof_err}");
+
+        let started = std::time::Instant::now();
+        let trickle_err = run_sign_in_against(Duration::from_millis(150), |mut stream| {
+            for _ in 0..30 {
+                if stream.write_all(b"{").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        })
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "sign-in trickle exceeded deadline: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            trickle_err.contains("desktop control socket"),
+            "{trickle_err}"
+        );
     }
 }

@@ -27,7 +27,7 @@ opening `stencilcraft-cli mcp --control …` in an MCP client edits the document
 see. File paths refer to the server's filesystem; tools can read and write files accessible
 to the process. The control socket listens on `127.0.0.1` only and every connection must sign in
 with a per-launch token before any request is read (the `auth` and `auth.challenge` frames of
-`craft-automation`). The app prints the token to stderr at start; give it a fixed one with
+`craft-automation`). The app prints a generated token to stderr at start; give it a fixed one with
 `--control-token TOKEN`, `--control-token-file PATH` (created with mode 0600 when missing), or
 `STENCILCRAFT_CONTROL_TOKEN` / `STENCILCRAFT_CONTROL_TOKEN_FILE`. The bridge takes the same
 flags and variables, and refuses to start without a token. Without the token no local process or web

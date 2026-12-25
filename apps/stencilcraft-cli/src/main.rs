@@ -118,7 +118,7 @@ fn mcp_command(args: &[String]) -> Result<(), String> {
                     "      With --control PORT every request is relayed to the running app's\n      control socket, so agents drive the document that is open in the window."
                 );
                 println!(
-                    "      The app prints its control token at start; pass it here, or through\n      STENCILCRAFT_CONTROL_TOKEN or STENCILCRAFT_CONTROL_TOKEN_FILE."
+                    "      Pass the app's control token (printed at start when generated, or the\n      supplied token / token file) here, or through STENCILCRAFT_CONTROL_TOKEN\n      or STENCILCRAFT_CONTROL_TOKEN_FILE."
                 );
                 return Ok(());
             }
