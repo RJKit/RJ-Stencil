@@ -80,6 +80,17 @@ fn group_of(
     }
 }
 
+fn row_speed_range(model: &str) -> std::ops::RangeInclusive<u8> {
+    crate::machine_catalog::caps(model)
+        .and_then(|caps| caps.speed.as_ref())
+        .and_then(|range| {
+            let min = u8::try_from(range.min).ok()?;
+            let max = u8::try_from(range.max).unwrap_or(u8::MAX);
+            (min <= max).then_some(min..=max)
+        })
+        .unwrap_or(1..=30)
+}
+
 /// The rows for `mode`, keeping the settings of rows that already exist.
 pub fn rows_for(
     doc: &Document,
@@ -181,7 +192,9 @@ impl StencilApp {
         );
         self.send.rows = rows_for(&self.engine.doc, mode, &self.send.rows, defaults);
         let action_entries = [Entry::new(false, "Cut"), Entry::new(true, "Draw")];
+        let speeds = row_speed_range(self.send.model);
         for row in &mut self.send.rows {
+            row.speed = row.speed.clamp(*speeds.start(), *speeds.end());
             Row::new().wrap(true).show(ui, |ui, _| {
                 let _ = Checkbox::new(Bind::bound(&mut row.enabled))
                     .label(format!("{} ({})", row.label, row.shapes))
@@ -204,7 +217,7 @@ impl StencilApp {
                     ("send-row-speed", row.key.as_str()),
                     "Speed",
                     &mut row.speed,
-                    1..=30,
+                    speeds.clone(),
                 );
                 let _ = Text::new("Passes").role(TypeRole::Label).show(ui);
                 crate::panels::number_u8(
@@ -717,6 +730,19 @@ impl StencilApp {
 mod tests {
     use super::*;
     use stencilcraft_engine::Command;
+
+    #[test]
+    fn grouped_speed_uses_the_plotter_limits() {
+        let model = "generic-gpgl";
+        let limit = crate::machine_catalog::caps(model)
+            .unwrap()
+            .speed
+            .as_ref()
+            .unwrap();
+        let range = row_speed_range(model);
+        assert_eq!(u8::try_from(limit.max).unwrap(), *range.end());
+        assert_eq!(u8::try_from(limit.min).unwrap(), *range.start());
+    }
 
     #[test]
     fn saved_plot_data_is_the_stream_the_cut_would_send() {
