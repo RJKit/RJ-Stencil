@@ -258,26 +258,6 @@ pub fn make_export_counts(doc: &stencilcraft_doc::Document) -> (usize, usize) {
     (included, total)
 }
 
-/// Visible layer paths that `hardware::plot_data` encodes, matching Send's visible-layer scope.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn make_plot_data_count(doc: &stencilcraft_doc::Document) -> usize {
-    doc.layers
-        .iter()
-        .filter(|layer| layer.visible)
-        .flat_map(|layer| layer.members.iter())
-        .filter_map(|id| doc.get_shape(*id))
-        .filter(|shape| {
-            !shape.hidden
-                && stencilcraft_geom::path_to_polylines(
-                    &shape.path,
-                    stencilcraft_geom::DEFAULT_FLATTEN_STEPS,
-                )
-                .iter()
-                .any(|line| line.points.len() >= 2)
-        })
-        .count()
-}
-
 /// Count placed images assigned to visible non-guide Raster operations (which G-code burns).
 pub fn make_export_raster_image_count(doc: &stencilcraft_doc::Document) -> usize {
     let assigned: std::collections::BTreeSet<_> = doc
@@ -464,7 +444,8 @@ impl StencilApp {
             // most needs the stream as a file.
             #[cfg(not(target_arch = "wasm32"))]
             if profile.is_some_and(Capabilities::encodable) {
-                let plot_paths = make_plot_data_count(&self.engine.doc);
+                self.send_mode_ui(ui);
+                let plot_paths = self.plot_data_count();
                 let _ = Text::new(i18n::fill(
                     "Plot data includes {count} path(s) on visible layers.",
                     &[("count", &plot_paths.to_string())],
@@ -748,7 +729,7 @@ mod tests {
             op.visible = false;
         }
         assert_eq!(make_export_counts(&app.engine.doc).0, 0);
-        assert_eq!(make_plot_data_count(&app.engine.doc), 1);
+        assert_eq!(app.plot_data_count(), 1);
         app.picker = crate::pickers::Picker::scripted([crate::pickers::Pick::Path(path.clone())]);
         let mut h = Harness::builder()
             .with_size([720.0, 1400.0])

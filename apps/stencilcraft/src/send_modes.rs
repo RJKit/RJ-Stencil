@@ -508,15 +508,22 @@ impl StencilApp {
 
     /// The jobs a cut sends: the whole design in Standard mode, else one per enabled row.
     pub fn send_jobs(&self, send: bool) -> Vec<(Document, stencilcraft_engine::HardwareCommand)> {
+        self.jobs_for_command(self.cut_command(send))
+    }
+
+    fn jobs_for_command(
+        &self,
+        base: stencilcraft_engine::HardwareCommand,
+    ) -> Vec<(Document, stencilcraft_engine::HardwareCommand)> {
         if self.send.mode == SendMode::Standard {
-            return vec![(self.engine.doc.clone(), self.cut_command(send))];
+            return vec![(self.engine.doc.clone(), base)];
         }
         self.send
             .rows
             .iter()
             .filter(|row| row.enabled && row.shapes > 0)
             .map(|row| {
-                let mut command = self.cut_command(send);
+                let mut command = base.clone();
                 if let stencilcraft_engine::HardwareCommand::Cut {
                     force,
                     speed,
@@ -567,6 +574,42 @@ fn plot_path(path: &std::path::Path, index: usize, count: usize) -> std::path::P
 }
 
 impl StencilApp {
+    /// Count enabled paths without cloning a document per group on every frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn plot_data_count(&self) -> usize {
+        let doc = &self.engine.doc;
+        let enabled: std::collections::HashSet<_> = self
+            .send
+            .rows
+            .iter()
+            .filter(|row| row.enabled)
+            .map(|row| row.key.as_str())
+            .collect();
+        doc.layers
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| layer.visible)
+            .flat_map(|(index, layer)| {
+                layer
+                    .members
+                    .iter()
+                    .filter_map(move |id| doc.get_shape(*id).map(|shape| (index, shape)))
+            })
+            .filter(|(index, shape)| {
+                !shape.hidden
+                    && (self.send.mode == SendMode::Standard
+                        || enabled
+                            .contains(group_of(self.send.mode, *index, doc, shape).0.as_str()))
+                    && stencilcraft_geom::path_to_polylines(
+                        &shape.path,
+                        stencilcraft_geom::DEFAULT_FLATTEN_STEPS,
+                    )
+                    .iter()
+                    .any(|line| line.points.len() >= 2)
+            })
+            .count()
+    }
+
     /// Write the Send tab's job as plot data: the byte stream the chosen cutter would
     /// receive, for a plotter that cuts from a storage device. Uses the same encoder and
     /// limits as sending and touches no hardware. A job with a row per colour or layer
@@ -589,7 +632,22 @@ impl StencilApp {
             );
             self.send.rows = rows_for(&self.engine.doc, self.send.mode, &self.send.rows, defaults);
         }
-        let jobs = self.send_jobs(false);
+        // Use the same border and device options as the visible Send controls.
+        let mut base = if !crate::machine_catalog::direct(caps)
+            && crate::send_network::network_capable(caps)
+        {
+            self.network_cut_command(false)
+        } else {
+            self.cut_command(false)
+        };
+        if !crate::machine_catalog::direct(caps)
+            && let stencilcraft_engine::HardwareCommand::Cut {
+                track_enhancing, ..
+            } = &mut base
+        {
+            *track_enhancing = false;
+        }
+        let jobs = self.jobs_for_command(base);
         let mut streams = Vec::with_capacity(jobs.len());
         for (doc, command) in &jobs {
             match stencilcraft_engine::hardware::plot_data(doc, command) {
@@ -628,7 +686,13 @@ impl StencilApp {
         let mut lines = Vec::with_capacity(count + 1);
         for (index, bytes) in streams.iter().enumerate() {
             let file = plot_path(&path, index, count);
-            if let Err(error) = std::fs::write(&file, bytes) {
+            let result = if count > 1 {
+                use std::io::Write as _;
+                std::fs::File::create_new(&file).and_then(|mut output| output.write_all(bytes))
+            } else {
+                std::fs::write(&file, bytes)
+            };
+            if let Err(error) = result {
                 lines.push(format!("{}: {error}", file.display()));
                 self.send.summary = Some(lines);
                 return;
@@ -663,14 +727,17 @@ mod tests {
         app.send.model = "generic-hpgl";
         app.mat = stencilcraft_machine::Mat::None;
         app.run_command(Command::ShapeAddRect {
-            x: 10.0,
+            x: 1.0,
             y: 10.0,
             width: 30.0,
             height: 20.0,
         });
-        let expected =
-            stencilcraft_engine::hardware::plot_data(&app.engine.doc, &app.cut_command(false))
-                .unwrap();
+        app.send.track_enhancing = true;
+        let expected = stencilcraft_engine::hardware::plot_data(
+            &app.engine.doc,
+            &app.network_cut_command(false),
+        )
+        .unwrap();
         app.picker = crate::pickers::Picker::scripted([crate::pickers::Pick::Path(path.clone())]);
         app.save_plot_data();
         assert_eq!(std::fs::read(&path).unwrap(), expected);
@@ -714,6 +781,10 @@ mod tests {
         app.send.mode = SendMode::LineColor;
         app.send.rows = rows_for(&app.engine.doc, SendMode::LineColor, &[], (false, 10, 5, 1));
         assert!(app.send_jobs(false).len() > 1, "one job per line colour");
+        assert_eq!(app.plot_data_count(), 2);
+        app.send.rows[0].enabled = false;
+        assert_eq!(app.plot_data_count(), 1);
+        app.send.rows[0].enabled = true;
         let second = plot_path(&path, 1, 2);
         std::fs::write(&second, b"keep").unwrap();
         app.picker = crate::pickers::Picker::scripted([crate::pickers::Pick::Path(path.clone())]);

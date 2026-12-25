@@ -16,9 +16,12 @@ architecture (CutJob, Capabilities, Protocol, Transport, DeviceRegistry) is in
   `hardware.cut` with `send: true`; control clients must treat this as a physical action.
 - **Plot data to a file.** The Send tab's "Save plot data…" writes the byte stream the
   chosen cutter would receive, with the same encoder and limits as sending, for a plotter
-  that cuts from a storage device. A job with a row per colour or layer writes one numbered
-  file per row. On a machine that takes force or speed from its panel, those values are not
-  in the stream. Not tried on a plotter here.
+  that cuts from a storage device. Choose the colour or layer rows to include even when
+  the plotter is offline. A single enabled job uses the chosen filename. Multiple enabled
+  jobs each get a numbered file, and existing numbered files are never replaced.
+  Offline network plotters use the same page edges as network Send. Machines that take
+  force or speed from their panel omit those settings from the stream. Hardware testing
+  is still pending.
 - **Reject, never clamp.** `encode_job` checks every value against the model's
   catalog row and returns `MachineError::Limit` naming the knob and the allowed
   range: force, speed, tool holder, tool, AutoBlade depth (0–10, holder 1), passes
