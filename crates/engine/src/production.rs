@@ -199,6 +199,16 @@ pub(crate) fn query(doc: &Document, command: &ProductionCommand) -> Result<Effec
     Ok(Effect::Production(effect))
 }
 
+/// Attachment IDs are independent of shape IDs. Allocate from the same
+/// free set both for explicit attachment and for copies of attached shapes.
+pub(crate) fn free_attach_ids(doc: &Document) -> impl Iterator<Item = u64> + use<> {
+    let used: BTreeSet<_> = doc
+        .shapes()
+        .filter_map(|shape| shape.production.attach)
+        .collect();
+    (1..=u64::MAX).filter(move |id| !used.contains(id))
+}
+
 /// Runs an editing production command on `doc` (the engine has taken the undo snapshot).
 pub(crate) fn execute(
     doc: &mut Document,
@@ -209,10 +219,12 @@ pub(crate) fn execute(
         ProductionCommand::Weld { ids } => weld(doc, &ids),
         ProductionCommand::Attach { ids } => {
             let ids = checked(doc, &ids, "shapes.attach", 2)?;
-            let group = ids.first().copied();
+            let group = free_attach_ids(doc)
+                .next()
+                .ok_or_else(|| EngineError::Internal("attach group ids exhausted".into()))?;
             for id in &ids {
                 if let Some(s) = doc.get_shape_mut(*id) {
-                    s.production.attach = group;
+                    s.production.attach = Some(group);
                 }
             }
             Ok(Effect::ShapesEdited { ids })
