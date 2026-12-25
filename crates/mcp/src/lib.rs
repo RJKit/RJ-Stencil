@@ -213,7 +213,14 @@ impl Session {
     fn run_command(&mut self, command: Command) -> Result<serde_json::Value, ProtocolError> {
         // A document can stay open across filesystem changes. Check stored
         // references again before the engine can lay out or duplicate live text.
-        if let Some(roots) = &self.roots {
+        // Removing objects and retaining existing outlines never load a font.
+        // Keep these recovery paths available if a stored reference changes.
+        if let Some(roots) = &self.roots
+            && !matches!(
+                &command,
+                Command::TextToOutlines { .. } | Command::ObjectsRemove { .. }
+            )
+        {
             fn check(roots: &Roots, shape: &stencilcraft_doc::Shape) -> Result<(), ProtocolError> {
                 if let Some(file) = shape.text.as_ref().and_then(|t| t.font.file.as_deref()) {
                     roots.stored_font(file)?;
@@ -3083,6 +3090,13 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(reply.contains("outside the read root"), "{reply}");
+            let path = session.engine.doc.get_shape(id).unwrap().path.clone();
+            session
+                .run_command(Command::TextToOutlines { ids: vec![id] })
+                .unwrap();
+            let recovered = session.engine.doc.get_shape(id).unwrap();
+            assert!(recovered.text.is_none());
+            assert_eq!(recovered.path, path);
         }
         let _ = std::fs::remove_dir_all(&base);
     }
