@@ -91,11 +91,15 @@ repeat its first node). Segment `s` runs from node `s` to the next.
 | `path.simplify` / `path_simplify` | `{ids, tolerance_mm}` | Refits with fewer nodes within `tolerance_mm` (0 < t ≤ 1000) of the original. |
 | `path.reverse` | `{ids}` | Reverses the direction (winding / traversal order) of every contour in the shapes. |
 | `path.add-anchor-points` | `{ids}` | Inserts a midpoint anchor on every segment of every contour in the shapes. |
+| `path.average-and-join` | `{a, a_contour?, b, b_contour?, a_end?, b_end?}` | Moves the chosen/nearest ends of two open contours (or both ends of one open contour) to their midpoint and fuses them into one node. |
+| `path.clean-up` | `{ids?}` | Removes stray move-only points and empty contours from the document (or from `ids` when non-empty). |
+| `path.split-into-grid` | `{ids, rows, columns, row_gutter_mm?, col_gutter_mm?}` | Replaces each target shape's bounding box with a `rows × columns` grid of rectangle cut shapes (`ShapesAdded`). |
+| `shapes.create-trim-marks` | `{ids?, length_mm?, offset_mm?}` | Adds 8 corner crop/trim marks around the union bounds of `ids` (or all visible shapes when empty) (`ShapeAdded`). |
 | `path.outline-stroke` / `path_outline_stroke` | `{ids, width_mm, join?, cap?, miter_limit?}` | Replaces each path with the filled outline of its stroke. `join`: `miter` (default), `round`, `bevel`; `cap`: `butt` (default), `round`, `square`; miter limit 1–100 (default 4). |
 | `shapes.to-path` / `shapes_to_path` | `{ids}` | Live rectangle/ellipse/polygon/star primitives become plain paths. |
 | `shapes.make-compound` / `shapes_make_compound` | `{ids}` | One compound path in the bottom-most shape's id and style. |
 | `shapes.release-compound` / `shapes_release_compound` | `{ids}` | Release Compound Path / Detach: one shape per contour; returns `ShapesAdded` with every id. |
-| `shape.pathfinder` / `shape_pathfinder` | `{ids, operation}` | Adds `subtract-all` (every other shape subtracted from the bottom one) to `union`, `difference`, `intersect`, `xor` (exclude), `divide`, `trim`, `merge`, `crop`, `outline`, `minus-back`. |
+| `shape.pathfinder` / `shape_pathfinder` | `{ids, operation}` | Adds `subtract-all` (every other shape subtracted from the bottom one) to `union`, `difference`, `intersect`, `xor` (exclude), `divide`, `trim`, `merge`, `crop`, `outline`, `minus-back`. A result with holes is one shape. `union`, `difference`, `subtract-all`, `intersect`, `xor` and `minus-back` add one shape also when it has separate parts, `trim` and `crop` one per source shape; `shapes.release-compound` takes it apart. An empty result adds no shape. |
 | `shapes.set-locked` / `shapes_set_locked` | `{ids, locked}` | Locked shapes reject edits and are left out of selections. |
 | `shapes.set-hidden` / `shapes_set_hidden` | `{ids, hidden}` | Hidden shapes are not exported (SVG, DXF, G-code, tiling, cut) or selected. |
 | `query.node-count` / `query_node_count` | `{ids?}` | `{"NodeCount": {shapes, contours, nodes, linear, bezier}}`; all shapes when `ids` is empty. A node with any handle counts as bezier. |
@@ -128,6 +132,7 @@ per-shape tool tags. This is the generator mapping, not a promise of hardware su
 
 | Command / tool | Params | Effect |
 | --- | --- | --- |
+| `generate.barcode` | `{symbology: code128\|qr, text, x, y, width, height}` | Adds one black compound cut path (`ShapeAdded`). The box in mm includes the quiet zone. Leave this margin blank. Code 128 accepts 1–128 ASCII characters. QR requires equal width and height and uses at least medium error correction. The input limit is 7,089 bytes, with a lower capacity depending on encoding. |
 | `generate.shape` | `{shape: {kind, ...}, x, y, width, height, replace?}` | Adds the shape fitted to the box (`ShapesAdded`); with `replace: id` regenerates that shape in place (`ShapesEdited`, same id), which is how its parameters are edited. Kinds and params: `heart`; `arrow {head_length 0.4, shaft_width 0.4}`; `speech-bubble {tail_height 0.25, tail_width 0.2, corner_radius 0.15}`; `ring {inner_ratio 0.6}`; `crescent {thickness 0.35}`; `gear {teeth 12, tooth_depth 0.15, hole_ratio 0}`; `spiral {turns 3}` (open); `banner {notch 0.12}`; `scallop-circle {scallops 12}`; `scallop-square {scallops 4}` (per side); `triangle {variant: isosceles\|right\|equilateral}`. Rectangle, rounded rectangle, ellipse, polygon and star are the existing `shape.add-*` primitives. |
 | `generate.score-line` | `{x0, y0, x1, y1, tip?, passes?}` | A line assigned to a Score operation with the selected tip and passes. |
 | `generate.fill` | `{ids, pattern?, spacing_mm?, angle_deg?, inset_mm?, dot_mm?, seed?, tool?}` | Sketch fill of each closed shape (even-odd: holes stay empty), assigned to Engrave by default. `pattern`: `lines` (default), `cross-hatch` (angle ± 45°), `grid` (angle and angle + 90°), `concentric`, `spiral`, `stipple-grid`, `stipple-random` (seeded jitter). `spacing_mm` default 0.4064 (0.016 in), `angle_deg` 45, `dot_mm` 0.5. `tool` selects the operation and settings using the mapping above. |
@@ -157,6 +162,8 @@ command and a `--command` for `stencilcraft-cli run`; editing commands are one u
 | `text.add` / `text_add` | `{text, font, size, x, y, alignment?, letter_spacing?, line_spacing?, kerning?, vertical?, weld?, flow?, letters?, style?}` | `ShapeAdded`. A live text shape on the top layer of `style` (default `cut`; `engrave` for the single-line font). |
 | `text.edit` / `text_edit` | `{id, …any text.add field but style}` | `ShapesEdited`. Lays the text out again; moves, turns, scales and mirrors made to the shape since are kept. |
 | `text.change-case` | `{ids, case}` | `ShapesEdited`. Converts letter case (`upper`, `lower`, `title`, `sentence`) of one or more live text shapes in place. |
+| `text.replace-all` | `{find, replace, options?, ids?}` | `ShapesEdited`. Replaces every match of `find` with `replace` across unlocked live text shapes (or the given `ids`) in one undo step. |
+| `text.smart-punctuation` | `{ids?, quotes?, dashes?, ellipsis?}` | `ShapesEdited`. Converts straight quotes, `--`/`---` dashes and `...` ellipses into typographic punctuation across live text shapes in one undo step. |
 | `text.to-outlines` / `text_to_outlines` | `{ids}` | `ShapesEdited`. The outlines stay as plain paths; the text is no longer editable. |
 | `text.ungroup` / `text_ungroup` | `{id, to}` | `ShapesAdded` with every id (the first keeps `id`). `to: lines` makes one text object per line (straight text only); `letters` one per letter, each live text in its exact place (nudges, curve and path placement become its transform). |
 | `text.fonts` / `text_fonts` | `{query?}` | `{"Fonts": {families: [{family, styles, single_line}]}}`: the built-in single-line family first, then installed fonts and loaded font files whose name contains `query`. A query: not recorded. |
@@ -307,14 +314,14 @@ produces a response with `id: null`. No request may abort the session on a bad p
 | `export.svg` | `{path, artwork?}` | `{path}`. Set `artwork: true` for a page-sized artwork SVG with visual stroke widths and unassigned paths; hidden shapes, hidden contours and guide-only shapes are left out. The default exports production geometry. |
 | `export.dxf` | `{path}` | `{path}` |
 | `export.gcode` | `{path, feed?, power?, engrave_power?, passes?, ramp?, mode?}` | `{path, warnings: [..]}` |
-| `tile.run` | `{path, sheet_w, sheet_h, overlap, marks?}` | `{tiles: n, warnings: [..]}` (a warning when shapes extend past the page, which tiling does not cover) |
-| `tile.preview` | `{path, sheet_w, sheet_h, overlap, columns?, scale?, marks?}` | `{path, tiles: n, warnings: [..]}` |
+| `tile.run` | `{path, sheet_w, sheet_h, overlap, marks?, bounds?}` | `{tiles: n, warnings: [..]}` (`bounds`: `"page"` default or `"artwork"` to tile visible output geometry past the page edge) |
+| `tile.preview` | `{path, sheet_w, sheet_h, overlap, columns?, scale?, marks?, bounds?}` | `{path, tiles: n, warnings: [..]}` |
 | `machines.list` | `{}` | array of machines: `{id, name, vendor, protocol, stock_surface, preparation_mat_group, make_export, make_connections, support, usb, firmware, cut_width_mm, cut_length_mm, media_width_mm, mats, tool_holders, tools, max_force_gf, force{min,max,unit}, speed{min,max,unit}, roll_feed, bluetooth, regmarks, quad_regmarks, overcut, multi_pass, notes}` (`null` = undocumented or unset) |
 | `machine.capabilities` | `{model}` | that machine's full capabilities row |
 | `machine.dry_run` | `{model, media?, force?, speed?, tool?, holder?, depth?, passes?, overcut?, mat?, media_size?: [w, l], pen?, track_enhancing?, bbox?, regmarks?: {width, length, x, y, search?, quad?}, order?: "none"\|"speed"\|"roller", interior_first?, closed_overcut?, mirror?, weld?, layers?: [{layer, skip?, holder?, passes?, force?, speed?}], path?}` | `{model, protocol, commands, bytes, bbox_mm, registration_wait, order, interior_first, closed_overcut_mm, mirror, weld, operations: [{layer, holder, passes, force, speed, paths}], truncated, transcript: [..], path}` |
 | `export.pdf` | `{path}` | `{path}` |
 | `export.image` | `{path, dpi?}` (`.png`, `.jpg`/`.jpeg`; dpi default 300, up to 4800) | `{path, dpi}` |
-| `import.file` | `{path, fit_to_page?, join?, join_tolerance?, dpi?}` | `{shapes: [id], images: [id]}` |
+| `import.file` | `{path, fit_to_page?, join?, join_tolerance?, dpi?}` | `{shapes: [id], images: [id], warnings: [text]}` |
 | `image.trace` | `{id, options?, style?}` | `{ShapesAdded: {ids}}` |
 | `image.remove-background` | `{id, tolerance}` | `{ImageChanged: {id}}` |
 | `objects.remove` | `{shape_ids?, image_ids?}` | `{ObjectsRemoved: {shape_ids, image_ids}}`; one undo step for the whole set |
@@ -371,7 +378,7 @@ key. `shapes.set-production` assigns the selected IDs to a matching operation wh
 | Command / tool | Params | Effect |
 | --- | --- | --- |
 | `shapes.slice` | `{a, b}` | Two overlapping closed shapes become every piece (a − b, b − a, a ∩ b; each separate region its own shape). The overlap takes the top shape's settings. `ShapesAdded`. |
-| `shapes.weld` | `{ids}` (≥ 2) | One outline for good; the first shape in document order keeps its id. |
+| `shapes.weld` | `{ids}` (≥ 2) | One outline for good; the back-most shape keeps its id. |
 | `shapes.attach` / `shapes.detach` | `{ids}` | Attached shapes stay in their arrangement on one mat and cut together (draw/score layers ride with their cut layer). Detach releases the whole group. |
 | `shapes.flatten` / `shapes.unflatten` | `{ids}` / `{id}` | Flatten: one Print Then Cut image (members kept as artwork) cut along the members' outline. Unflatten restores them where the image is now. |
 | `shape.contour` | `{id, contours, hidden}` | Hide or show contours (subpath indices). Hidden contours stay in the path but every export (SVG, DXF, G-code, tiling, cut, cut jobs) leaves them out. |
@@ -398,7 +405,9 @@ kept from the real outline; needs `nest`), `rotation_step_deg` (0 or 1–180, de
 most 36 angles), `mirror_on` / `mirror_off`
 (mat indices; iron-on, HTV and Infusible Ink materials mirror automatically), `page`
 (`width_mm`, `height_mm` default US Letter; `marks` `silhouette`/`cricut`/`four-corner`;
-`mark_length_mm` 20, `mark_thickness_mm` 0.5, `mark_inset_mm` 15.9). Pieces are grouped onto
+`mark_length_mm` 20, `mark_thickness_mm` 0.5, `mark_inset_mm` 15.9; `compact` moves the right
+and bottom marks in to the pieces, not for Cricut machines and only with `bleed_mm` up to
+2, see [`print-cut.md`](print-cut.md)). Pieces are grouped onto
 mats by print-then-cut / material / colour. A piece too big for the mat (or for the machine's
 Print Then Cut maximum) is an error naming the shape and the limit. Mat coordinates are mm
 from the top-left of the cut area, y down the mat; each placement carries its
@@ -464,15 +473,17 @@ closed contours so overlaps are cut once) and `layers` (cut by layer: per layer 
 `#rrggbb` line colour, `skip`, `holder` (alias `tool`) 1 or 2, `passes`, `force`,
 `speed`; an unknown layer or field, or a value outside the machine's limits, is an
 error). See
-[`machine.md`](machine.md) › Job options. There is deliberately **no** MCP method that sends
-to hardware; a real send is only `stencilcraft-cli cut --device …`, run by a person.
+[`machine.md`](machine.md) › Job options. None of the `machine_*` tools sends to hardware.
+The `hardware.cut` engine command does with `send: true` (see
+[Explicit hardware engine commands](#explicit-hardware-engine-commands)).
 
 ## Import and trace
 
-`import_file` adds a file to the **current** document (undoable): SVG/SVGZ, DXF, PDF, EPS/PS
-and Illustrator `.ai` vector paths become cut shapes (as is, 1:1, unless `fit_to_page`
-scales them to the board), with open paths whose ends meet within `join_tolerance` mm
-(default 0.05) joined into polylines unless `join: false`. Raster files (PNG, JPEG, BMP,
+`import_file` adds a file to the **current** document (undoable): SVG/SVGZ, DXF, HP-GL and
+HP-GL/2 plot files (`.plt`, `.hpgl`), PDF, EPS/PS and Illustrator `.ai` vector paths become
+cut shapes (as is, 1:1, unless `fit_to_page` scales them to the board), with open paths
+whose ends meet within `join_tolerance` mm (default 0.05) joined into polylines unless
+`join: false`. Raster files (PNG, JPEG, BMP,
 GIF first frame, TIFF, WebP) are placed as an image object sized at `dpi` (default 96) to
 trace; HEIC/HEIF is refused with a message. Files over 64 MiB, images over 10,000 px a
 side or 16 million pixels, and more than 200,000 paths are errors, never crashes. Only
@@ -480,6 +491,31 @@ path geometry is read from vector files: fills, text, embedded images and symbol
 instances are dropped. An SVG with text, a mask, a filter or CSS the importer ignores
 imports without those parts; what was skipped is printed to the server's stderr (the CLI
 `import-svg` prints the same warnings). Convert text to paths first to keep it.
+
+`.cdr` drawings (versions 1 to 27, and `.cdt` templates) and `.cmx` files come in at their
+physical size, with the pages side by side. Above 100 pages the importer keeps the artwork
+and warns that only the first 100 frames fit. Fit to page combines the artwork on one page.
+Opened as a new document (desktop Open, CLI
+`import`), the first page is the board, layers split by outline colour (fill colour for a
+shape without an outline) with one operation each, and groups and both colours are kept. One
+exception: with `join` on (the default), an open single-contour path outside a group is
+rebuilt, takes its operation's colour as line colour and loses its fill colour.
+Importing into an open document (`import_file`, desktop Import) adds the shapes with their
+groups and colours, without those layers, operations or page frames; CLI `import --into`
+adds the paths only. Outline widths, text, bitmaps, blend, contour and brush groups, hidden
+objects, objects beside the pages and guidelines are not imported, and clipping is not
+applied. Shapes with neither fill nor outline are left out too. They are kept if their paint
+may not have been read: in files of versions 4 to 6 and from 16, where styles may not be
+read, and when some fills or records could not be read. `import_file` lists what was left out in
+`warnings`; the desktop shows it in the status line and the CLI prints it to stderr.
+
+A `.plt` or `.hpgl` file is read as HP-GL or HP-GL/2 (40 plotter units per mm). `import_file`
+keeps each pen's colour as the line colour of its cut shapes. The CLI `import` without
+`--into` writes one layer and cut operation per pen and colour; with `--into` the pen colours
+are not kept. Filled areas come in as outlines and dashed lines as solid ones. What was left
+out or changed (labels, for example) is returned in `warnings`
+and printed to stderr by the CLI. A `.plt` file that holds another supported format, such as PostScript
+or PDF, is read as that format; other content that is not HP-GL is an error.
 
 `image_trace` turns a placed image into closed paths. `options` (all optional):
 
@@ -515,10 +551,19 @@ On the desktop control socket, send each hardware command as a standalone reques
 The editor must accept a job before the frame timeout. A request that times out before acceptance cannot start later. An accepted job uses the document as it appeared at acceptance and runs on the connection thread. Wait for its final reply, which can take longer than the frame timeout. The editor checks for cancellation before dispatch and again before submitting the job to the driver. Once submitted, cancellation can stop the wait but cannot guarantee that the cutter will stop moving. If the client disconnects, check the cutter before retrying. Linux paired-device inventory needs no editor frame.
 
 `hardware.devices` enumerates connected cutter-vendor USB descriptors.
-`hardware.cut` takes `model` (catalog id), `location` (from discovery), `mat`,
+`hardware.cut` takes `model` (catalog id), `location` (from discovery, or `tcp://HOST:PORT` for a network plotter), `mat`,
 `force`, `speed`, optional AutoBlade `depth` (0–10), `tool`, `draw`, `holder`, `passes`, `mirror`, optional `bluetooth` ({`address`, `channel`, `ble`}, BLE on Linux and macOS, or experimental Classic RFCOMM on Linux), and `send` (defaults false). Matless jobs are bounded by the document board size. False validates visible document
 paths; **true physically submits the cut**. These commands do not change document
 history. USB requires the engine `usb` feature (enabled by the desktop).
+
+A network `location` needs no discovery and no build feature: `send: true` connects to that
+host and port and writes the job, giving up after five seconds without an answer. It is for
+GP-GL, HP-GL and DMPL models; others are refused. If the link fails while sending, part of
+the job may already be in the plotter: check it before sending again.
+
+`force` and `speed` are required but, on a model that takes them from its panel, they are
+not sent instead of being refused: the reply, for a dry run too, lists them as
+`"not_sent": ["force", "speed"]`.
 
 With a Bluetooth-enabled Linux desktop running `--control`, use the MCP bridge to that desktop. The standalone CLI lacks the Bluetooth backend. On the desktop, `hardware.bluetooth_classic_devices` lists recognized paired cutters with a serial port service. Each entry in `bluetooth_devices` contains `location`, `model` and `name`. Use the location as the Classic address. Discovery does not open a port or determine the RFCOMM channel.
 

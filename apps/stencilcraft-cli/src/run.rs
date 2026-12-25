@@ -18,6 +18,8 @@ pub struct RunRequest {
     pub tile_prefix: Option<String>,
     /// `--tile-marks`: stamp registration marks on every sheet.
     pub tile_marks: bool,
+    /// `--tile-bounds page|artwork`: tile the page (default) or the visible artwork bounds.
+    pub tile_scope: stencilcraft_tiling::TileScope,
     /// Cut profile for `.gcode` exports; other formats ignore it.
     pub gcode: GcodeSettings,
     /// Pixels per inch for `.png`/`.jpg` exports.
@@ -40,6 +42,7 @@ impl Default for RunRequest {
             overlap: 0.0,
             tile_prefix: None,
             tile_marks: false,
+            tile_scope: stencilcraft_tiling::TileScope::Page,
             gcode: GcodeSettings::default(),
             dpi: 300.0,
             kerf_options: stencilcraft_kerf::OffsetOptions::default(),
@@ -106,16 +109,19 @@ impl RunRequest {
                     // so flags stay order-independent.
                     let overlap = req.overlap;
                     let marks = req.tile_marks;
+                    let scope = req.tile_scope;
                     let tiling = req.tiling.get_or_insert_with(|| Tiling {
                         sheet_w: w,
                         sheet_h: h,
                         overlap,
                         prefix: String::new(),
                         marks,
+                        scope,
                     });
                     tiling.sheet_w = w;
                     tiling.sheet_h = h;
                     tiling.overlap = overlap;
+                    tiling.scope = scope;
                 }
                 "--tile-marks" => {
                     req.tile_marks = true;
@@ -123,6 +129,14 @@ impl RunRequest {
                         t.marks = true;
                     }
                     advance = 1;
+                }
+                "--tile-bounds" => {
+                    let scope = stencilcraft_tiling::TileScope::parse(value()?)
+                        .map_err(|e| PipelineError::User(e.to_string()))?;
+                    req.tile_scope = scope;
+                    if let Some(t) = req.tiling.as_mut() {
+                        t.scope = scope;
+                    }
                 }
                 "--preview" => {
                     req.preview = true;
@@ -179,7 +193,7 @@ impl RunRequest {
                 "-h" | "--help" => {
                     println!("usage: stencilcraft-cli run --in FILE [flags] --export OUT");
                     println!(
-                        "flags: --apply-kerf MM --kerf-join miter|round|bevel --kerf-limit N --tile-sheet WxH --overlap MM --tile-prefix PREFIX --tile-marks"
+                        "flags: --apply-kerf MM --kerf-join miter|round|bevel --kerf-limit N --tile-sheet WxH --overlap MM --tile-prefix PREFIX --tile-marks --tile-bounds page|artwork"
                     );
                     println!(
                         "       --command JSON (repeatable; an engine command such as shapes.replicate-fill, run before kerf)"

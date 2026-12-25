@@ -4,10 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "StencilCraft file import: SVG, DXF, PDF, EPS/AI vectors and raster images into a document"
+description = "StencilCraft file import: SVG, DXF, HP-GL, CDR/CMX, PDF, EPS/AI vectors and raster images into a document"
 
 [dependencies]
+craft-cdr = { workspace = true }
 craft-file-import = { workspace = true }
+craft-plotter = { workspace = true }
 kurbo = { workspace = true }
 thiserror = { workspace = true }
 craft-raster-codecs = { workspace = true }

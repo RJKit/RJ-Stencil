@@ -580,6 +580,15 @@ impl StencilApp {
             )]);
             return;
         };
+        if self.send.mode != SendMode::Standard {
+            let defaults = (
+                self.send.draw,
+                self.send.pressure_override,
+                self.send.speed_override,
+                self.send.passes,
+            );
+            self.send.rows = rows_for(&self.engine.doc, self.send.mode, &self.send.rows, defaults);
+        }
         let jobs = self.send_jobs(false);
         let mut streams = Vec::with_capacity(jobs.len());
         for (doc, command) in &jobs {
@@ -728,6 +737,56 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(first.parent(), path.parent());
         assert_eq!(first.extension(), path.extension());
+    }
+
+    #[test]
+    fn save_plot_data_refreshes_stale_rows_after_document_edits() {
+        let dir =
+            std::env::temp_dir().join(format!("stencilcraft-plot-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("job.plt");
+        let mut app = StencilApp::new(None);
+        app.send.model = "generic-hpgl";
+        app.mat = stencilcraft_machine::Mat::None;
+        app.run_command(Command::ShapeAddRect {
+            x: 10.0,
+            y: 10.0,
+            width: 30.0,
+            height: 20.0,
+        });
+        let first = app.engine.doc.shapes().map(|s| s.id).next().unwrap();
+        app.set_selection([first]);
+        app.set_selection_colour(
+            crate::colour_panels::ColourTarget::Line,
+            Some("#ff0000".into()),
+        );
+        app.send.mode = SendMode::LineColor;
+        app.send.rows = rows_for(&app.engine.doc, SendMode::LineColor, &[], (false, 10, 5, 1));
+        assert_eq!(app.send.rows.len(), 1);
+
+        // Add a second shape with a different colour without reopening send_mode_ui.
+        app.run_command(Command::ShapeAddRect {
+            x: 60.0,
+            y: 10.0,
+            width: 30.0,
+            height: 20.0,
+        });
+        let second = app.engine.doc.shapes().map(|s| s.id).last().unwrap();
+        app.set_selection([second]);
+        app.set_selection_colour(
+            crate::colour_panels::ColourTarget::Line,
+            Some("#0000ff".into()),
+        );
+        app.picker = crate::pickers::Picker::scripted([crate::pickers::Pick::Path(path.clone())]);
+        app.save_plot_data();
+        let one = plot_path(&path, 0, 2).exists();
+        let two = plot_path(&path, 1, 2).exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            one && two,
+            "stale rows must refresh to include the new colour"
+        );
     }
 
     #[test]

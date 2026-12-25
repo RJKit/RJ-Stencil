@@ -26,8 +26,8 @@ craft-behavior = { workspace = true }
 craft-host = { workspace = true }
 craft-i18n = { workspace = true }
 craft-font-manager = { workspace = true, features = ["ui"] }
-# Type › Spelling…: the Check Spelling dialog and the bundled English word list.
-craft-text = { workspace = true, features = ["ui"] }
+# Type › Spelling… and Edit › Find and Replace…: shared Craft dialogs and matcher.
+craft-text = { workspace = true, features = ["ui", "find"] }
 craft-keymap = { workspace = true }
 craft-menu = { workspace = true }
 craft-nightly = { workspace = true }
@@ -58,6 +58,8 @@ tiny-skia = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 craft-platform = { workspace = true, features = ["clipboard-system"] }
+# Which graphics backend the window starts on (DirectX 12 first on Windows).
+craft-gpu = { workspace = true, features = ["startup"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rfd = { workspace = true, features = ["file-handle-inner"] }

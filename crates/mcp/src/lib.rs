@@ -342,6 +342,11 @@ impl Session {
                     .get("marks")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
+                let scope = match params.get("bounds").and_then(serde_json::Value::as_str) {
+                    Some(raw) => stencilcraft_tiling::TileScope::parse(raw)
+                        .map_err(|e| ProtocolError::Bad(e.to_string()))?,
+                    None => stencilcraft_tiling::TileScope::Page,
+                };
                 let working =
                     stencilcraft_kerf::apply_for_export(&self.engine.doc, &Default::default())
                         .map_err(|e| ProtocolError::Bad(e.to_string()))?;
@@ -352,6 +357,7 @@ impl Session {
                         sheet_h,
                         overlap_mm: overlap,
                         marks,
+                        scope,
                     },
                 )
                 .map_err(|e| ProtocolError::Bad(e.to_string()))?;
@@ -363,9 +369,13 @@ impl Session {
                     std::fs::write(&tile_path, text)
                         .map_err(|e| ProtocolError::Bad(format!("{tile_path}: {e}")))?;
                 }
-                let warnings: Vec<String> = stencilcraft_tiling::past_board_warning(&working)
-                    .into_iter()
-                    .collect();
+                let warnings: Vec<String> = if scope == stencilcraft_tiling::TileScope::Page {
+                    stencilcraft_tiling::past_board_warning(&working)
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 Ok(serde_json::json!({ "tiles": count, "warnings": warnings }))
             }
             "tile.preview" => {
@@ -380,6 +390,11 @@ impl Session {
                     .get("marks")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true);
+                let scope = match params.get("bounds").and_then(serde_json::Value::as_str) {
+                    Some(raw) => stencilcraft_tiling::TileScope::parse(raw)
+                        .map_err(|e| ProtocolError::Bad(e.to_string()))?,
+                    None => stencilcraft_tiling::TileScope::Page,
+                };
                 let columns = params
                     .get("columns")
                     .and_then(serde_json::Value::as_u64)
@@ -399,12 +414,17 @@ impl Session {
                         sheet_h,
                         overlap_mm: overlap,
                         marks,
+                        scope,
                     },
                 )
                 .map_err(|e| ProtocolError::Bad(e.to_string()))?;
-                let warnings: Vec<String> = stencilcraft_tiling::past_board_warning(&working)
-                    .into_iter()
-                    .collect();
+                let warnings: Vec<String> = if scope == stencilcraft_tiling::TileScope::Page {
+                    stencilcraft_tiling::past_board_warning(&working)
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 // A preview with no sheets fails; when shapes are off the page, that is why.
                 let text = stencilcraft_svg::export_tile_preview(
                     &pieces,
@@ -440,8 +460,9 @@ impl Session {
                     options.dpi = dpi;
                     options.use_embedded_dpi = false;
                 }
-                let mut imported = stencilcraft_import::import_file(&path, &options)
-                    .map_err(|e| ProtocolError::Bad(e.to_string()))?;
+                let (mut imported, warnings) =
+                    stencilcraft_import::import_file_with_warnings(&path, &options)
+                        .map_err(|e| ProtocolError::Bad(e.to_string()))?;
                 let images = std::mem::take(&mut imported.images);
                 let mut shape_ids = Vec::new();
                 if !imported.shapes.is_empty() {
@@ -463,7 +484,9 @@ impl Session {
                         image_ids.push(id);
                     }
                 }
-                Ok(serde_json::json!({ "shapes": shape_ids, "images": image_ids }))
+                Ok(serde_json::json!({
+                    "shapes": shape_ids, "images": image_ids, "warnings": warnings
+                }))
             }
             "export.pdf" => {
                 let path = str_param(params, "path")?;
@@ -621,6 +644,10 @@ fn engine_tool_schema(command: &str) -> (serde_json::Value, serde_json::Value) {
         "shapes.offset" => (
             json!({"ids": ids, "distance_mm": number, "join": {"type": "string", "enum": ["miter", "round", "bevel"]}, "miter_limit": number}),
             json!(["ids", "distance_mm"]),
+        ),
+        "generate.barcode" => (
+            json!({"symbology":{"type":"string","enum":["code128","qr"]},"text":{"type":"string","minLength":1,"maxLength":7089},"x":number,"y":number,"width":number,"height":number}),
+            json!(["symbology", "text", "x", "y", "width", "height"]),
         ),
         "generate.shape" => (
             json!({"shape": {"type": "object", "description": "{kind: heart|arrow|speech-bubble|ring|crescent|gear|spiral|banner|scallop-circle|scallop-square|triangle, ...kind params}"}, "x": number, "y": number, "width": number, "height": number, "replace": {"type": "integer"}}),
@@ -968,6 +995,7 @@ fn mats_schema() -> serde_json::Value {
             "width_mm": number, "height_mm": number,
             "marks": {"type": "string", "enum": ["silhouette", "cricut", "four-corner"]},
             "mark_length_mm": number, "mark_thickness_mm": number, "mark_inset_mm": number,
+            "compact": {"type": "boolean", "description": "Move the right and bottom marks in to the artwork (default false; not for Cricut machines; bleed_mm at most 2)"},
         }},
     })
 }
@@ -1063,7 +1091,7 @@ const ENGINE_TOOLS: &[(&str, &str, &str)] = &[
     (
         "shape_pathfinder",
         "shape.pathfinder",
-        "Pathfinder on shapes in document order. Args: ids, operation (union, difference, subtract-all, intersect, xor, divide, trim, merge, crop, outline, minus-back).",
+        "Pathfinder on shapes from back to front. Args: ids, operation (union, difference, subtract-all, intersect, xor, divide, trim, merge, crop, outline, minus-back).",
     ),
     (
         "shapes_set_locked",
@@ -1124,6 +1152,11 @@ const ENGINE_TOOLS: &[(&str, &str, &str)] = &[
         "shapes_offset",
         "shapes.offset",
         "Add an offset outline of each shape: positive `distance_mm` grows, negative is an internal offset. Optional `join` (miter, round, bevel; default miter) and `miter_limit` (corner limit, >= 1, default 4).",
+    ),
+    (
+        "generate_barcode",
+        "generate.barcode",
+        "Place Code 128 (up to 128 ASCII characters) or QR (square, medium correction or better) as a filled cut path. The box in mm includes the quiet zone.",
     ),
     (
         "generate_shape",
@@ -1621,14 +1654,14 @@ fn mcp_tools() -> Vec<serde_json::Value> {
         ),
         (
             "tile_run",
-            "Export tiled SVGs using a filename prefix and sheet dimensions in millimetres. Set marks to true to stamp registration marks on each sheet.",
-            json!({"path": path, "sheet_w": number, "sheet_h": number, "overlap": number, "marks": json!({"type": "boolean"})}),
+            "Export tiled SVGs using a filename prefix and sheet dimensions in millimetres. Set marks to true to stamp registration marks on each sheet, and bounds to \"artwork\" to tile visible artwork bounds instead of the page.",
+            json!({"path": path, "sheet_w": number, "sheet_h": number, "overlap": number, "marks": json!({"type": "boolean"}), "bounds": json!({"type": "string", "enum": ["page", "artwork"]})}),
             json!(["path", "sheet_w", "sheet_h"]),
         ),
         (
             "tile_preview",
             "Write one SVG page showing every sheet of the tiling, each in a framed cell, so the whole job can be inspected before cutting.",
-            json!({"path": path, "sheet_w": number, "sheet_h": number, "overlap": number, "columns": json!({"type": "integer"}), "scale": number, "marks": json!({"type": "boolean"})}),
+            json!({"path": path, "sheet_w": number, "sheet_h": number, "overlap": number, "columns": json!({"type": "integer"}), "scale": number, "marks": json!({"type": "boolean"}), "bounds": json!({"type": "string", "enum": ["page", "artwork"]})}),
             json!(["path", "sheet_w", "sheet_h"]),
         ),
         (
@@ -1674,7 +1707,7 @@ fn mcp_tools() -> Vec<serde_json::Value> {
         ),
         (
             "import_file",
-            "Import a file into the current document: SVG, DXF, PDF, EPS/PS/AI vector paths (added as cut shapes), or a PNG/JPEG/BMP/GIF/TIFF/WebP image (placed as an image object to trace). fit_to_page scales vectors to the board (else 1:1); join (default true) joins open paths whose ends meet within join_tolerance mm (default 0.05); dpi sizes images (default 96).",
+            "Import a file into the current document: SVG, DXF, CDR/CDT/CMX, HP-GL (.plt, .hpgl), PDF, EPS/PS/AI vector paths (added as cut shapes; what a CDR, CMX or HP-GL import leaves out is listed in warnings), or a PNG/JPEG/BMP/GIF/TIFF/WebP image (placed as an image object to trace). fit_to_page scales vectors to the board (else 1:1); join (default true) joins open paths whose ends meet within join_tolerance mm (default 0.05); dpi sizes images (default 96).",
             json!({"path": path, "fit_to_page": json!({"type": "boolean"}), "join": json!({"type": "boolean"}), "join_tolerance": number, "dpi": number}),
             json!(["path"]),
         ),
@@ -1829,8 +1862,8 @@ fn machine_capabilities(params: &serde_json::Value) -> Result<serde_json::Value,
 /// Longest transcript a dry run returns inline.
 const DRY_RUN_LINES: usize = 5000;
 
-/// `machine.dry_run`: validate and encode the document for a model. Never
-/// sends: real sends are only `stencilcraft-cli cut --device`.
+/// `machine.dry_run`: validate and encode the document for a model. Like every
+/// `machine.*` method it never sends; `hardware.cut` and `stencilcraft-cli cut --device` do.
 fn machine_dry_run(
     doc: &stencilcraft_doc::Document,
     params: &serde_json::Value,
@@ -2633,6 +2666,22 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(bad.contains("\"ok\":false"), "{bad}");
+    }
+
+    #[test]
+    fn generate_barcode_places_a_qr_code_through_mcp() {
+        let mut session = Session::default();
+        let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"generate_barcode","arguments":{"symbology":"qr",
+            "text":"Box 27","x":10,"y":12,"width":35,"height":35}}});
+        let reply = session
+            .handle_stdio_line(&request.to_string())
+            .unwrap()
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(value["result"]["isError"], false, "{reply}");
+        assert_eq!(session.engine.doc.shape_count(), 1);
+        session.engine.doc.validate().unwrap();
     }
 
     #[test]

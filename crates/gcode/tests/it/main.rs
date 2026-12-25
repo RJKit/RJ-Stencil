@@ -545,3 +545,38 @@ fn support_agrees_with_export_report_for_every_kind() -> Result<(), Box<dyn std:
     }
     Ok(())
 }
+
+#[test]
+fn settings_the_laser_cannot_apply_are_reported_not_dropped()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = doc_with_layers();
+    let line = push_line(&mut doc, 0.0, 0.0, 10.0, 0.0);
+    doc.operations
+        .push(op(1, "outline", OperationKind::Cut, vec![line]));
+    let plain = export_report(&doc, &GcodeSettings::default())?;
+    assert!(plain.warnings.is_empty(), "{:?}", plain.warnings);
+
+    doc.operations[0].settings.focus_mm = -2.0;
+    doc.operations[0].settings.tabs = vec![stencilcraft_doc::Tab {
+        offset_mm: 2.0,
+        width_mm: 1.0,
+    }];
+    let report = export_report(&doc, &GcodeSettings::default())?;
+    assert_eq!(
+        report.text, plain.text,
+        "neither setting reaches the program"
+    );
+    for setting in ["focus", "tabs"] {
+        assert_eq!(
+            report
+                .warnings
+                .iter()
+                .filter(|w| w.contains("outline") && w.contains(setting))
+                .count(),
+            1,
+            "{setting}: {:?}",
+            report.warnings
+        );
+    }
+    Ok(())
+}

@@ -21,6 +21,46 @@ use stencilcraft_engine::{
 use crate::panels::{EditAction as E, ScreenSide};
 use crate::{StencilApp, TopMenuAction as A, WorkspacePanel as P};
 
+/// Every real menu item with a keyboard shortcut, formatted for `platform`, in menu order.
+pub fn collect_shortcuts(
+    app: &StencilApp,
+    platform: craft_keymap::Platform,
+) -> Vec<(String, String)> {
+    fn walk_entries(
+        prefix: &str,
+        entries: &[MenuEntry<A>],
+        platform: craft_keymap::Platform,
+        out: &mut Vec<(String, String)>,
+    ) {
+        for entry in entries {
+            let MenuEntry::Item(item) = entry else {
+                continue;
+            };
+            let name = item.shown_label();
+            let path = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix} › {name}")
+            };
+            if let Some(children) = item.children() {
+                walk_entries(&path, children, platform, out);
+            } else if item.command != Some(A::NotYet)
+                && let Some(chord) = item.shortcut
+            {
+                out.push((path, chord.display(platform)));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for top in build(app) {
+        let title = top.shown_label();
+        if let Some(children) = top.children() {
+            walk_entries(&title, children, platform, &mut out);
+        }
+    }
+    out
+}
+
 /// The tooltip of an item whose command does not exist yet.
 pub const NOT_YET: &str = "Not yet implemented";
 
@@ -304,7 +344,7 @@ fn file(app: &StencilApp) -> Vec<MenuEntry<A>> {
             .shortcut(Chord::new(Mods::CMD, Key::O))
             .into(),
         sub("Open Recent Files", recent),
-        todo("Show in Folder"),
+        when("Show in Folder", A::ShowInFolder, app.open_path.is_some()),
         SEP,
         item("Close", A::CloseDoc)
             .shortcut(Chord::new(Mods::CMD, Key::W))
@@ -342,6 +382,16 @@ fn file(app: &StencilApp) -> Vec<MenuEntry<A>> {
                 item("SVG…", A::ImportSvg).into(),
                 item("Image…", A::ImportImage).into(),
                 item("DXF…", A::ImportVector(crate::file_menu::ImportKind::Dxf)).into(),
+                item(
+                    "CDR / CMX…",
+                    A::ImportVector(crate::file_menu::ImportKind::Cdr),
+                )
+                .into(),
+                item(
+                    "PLT / HP-GL…",
+                    A::ImportVector(crate::file_menu::ImportKind::HpGl),
+                )
+                .into(),
                 item("PDF…", A::ImportVector(crate::file_menu::ImportKind::Pdf)).into(),
                 item(
                     "AI / EPS…",
@@ -397,7 +447,7 @@ fn file(app: &StencilApp) -> Vec<MenuEntry<A>> {
             .into(),
         SEP,
         item("Document Setup…", A::ShowPanel(P::PageSetup)).into(),
-        todo("File Info…"),
+        item("File Info…", A::FileInfo).into(),
         SEP,
         item("Print…", A::Print)
             .shortcut(Chord::new(Mods::CMD, Key::P))
@@ -457,8 +507,10 @@ fn edit_menu(app: &StencilApp) -> Vec<MenuEntry<A>> {
             .enabled(any)
             .into(),
         SEP,
-        todo("Find and Replace…"),
-        todo("Find Next"),
+        item("Find and Replace…", A::FindAndReplace).into(),
+        item("Find Next", A::FindNext)
+            .enabled(!app.find_replace.last_query.is_empty())
+            .into(),
         sub(
             "Spelling",
             vec![
@@ -468,7 +520,7 @@ fn edit_menu(app: &StencilApp) -> Vec<MenuEntry<A>> {
                 todo("Auto Spell Check"),
             ],
         ),
-        todo("Edit Custom Dictionary…"),
+        item("Edit Custom Dictionary…", A::EditCustomDictionary).into(),
         SEP,
         item("Duplicate", A::Duplicate)
             .shortcut(Chord::new(Mods::CMD, Key::D))
@@ -484,7 +536,7 @@ fn edit_menu(app: &StencilApp) -> Vec<MenuEntry<A>> {
         item("Select by Color…", A::ShowPanel(P::SelectByColor)).into(),
         SEP,
         item("History…", A::ShowPanel(P::History)).into(),
-        todo("Keyboard Shortcuts…"),
+        item("Keyboard Shortcuts…", A::KeyboardShortcuts).into(),
         item("Preferences…", A::ShowPanel(P::Preferences))
             .shortcut(Chord::new(Mods::CMD, Key::K))
             .into(),
@@ -706,7 +758,7 @@ fn object(app: &StencilApp) -> Vec<MenuEntry<A>> {
             .into(),
         todo("Crop Image"),
         todo("Rasterize…"),
-        todo("Create Trim Marks"),
+        when("Create Trim Marks", A::CreateTrimMarks, any),
         SEP,
         sub(
             "Path",
@@ -719,7 +771,7 @@ fn object(app: &StencilApp) -> Vec<MenuEntry<A>> {
                     CMD_ALT,
                     Key::J,
                 ),
-                todo("Average & Join…"),
+                edit("Average & Join", E::AverageAndJoin, any),
                 SEP,
                 edit("Outline Stroke", E::OutlineStroke, any),
                 edit("Offset Path…", E::Offset { internal: false }, true),
@@ -729,8 +781,8 @@ fn object(app: &StencilApp) -> Vec<MenuEntry<A>> {
                 eff("Smooth…", crate::effects::EffectMenu::Smooth),
                 edit("Add Anchor Points", E::AddAnchorPoints, any),
                 edit("Delete Points", E::DeleteNodes, nodes),
-                todo("Split Into Grid…"),
-                todo("Clean Up…"),
+                when("Split Into Grid…", A::OpenSplitIntoGrid, any),
+                edit("Clean Up", E::CleanUp, true),
                 SEP,
                 edit("Break at Point", E::Break, nodes),
                 edit("Close Path", E::Close, any),
@@ -1029,18 +1081,35 @@ fn type_menu(app: &StencilApp) -> Vec<MenuEntry<A>> {
             .text_session
             .as_ref()
             .is_some_and(|session| session.id.is_some());
+    let ((is_bold, is_italic), (can_bold, can_italic)) = app.text_bold_italic_menu_state();
+    let recent_fonts = if app.prefs.recent_fonts.is_empty() {
+        vec![when("No Recent Fonts", A::NotYet, false)]
+    } else {
+        app.prefs
+            .recent_fonts
+            .iter()
+            .enumerate()
+            .map(|(i, family)| item(family, A::UseRecentFont(i)).literal().into())
+            .collect()
+    };
     vec![
         sub(
             "Font",
             vec![item("System Fonts…", A::ShowPanel(P::TextStyle)).into()],
         ),
-        todo("Recent Fonts"),
+        sub("Recent Fonts", recent_fonts),
         sub(
             "Size",
             vec![item("Custom…", A::ShowPanel(P::TextStyle)).into()],
         ),
-        todo("Bold"),
-        todo("Italic"),
+        item("Bold", A::ToggleTextBold)
+            .enabled(can_bold)
+            .check(is_bold)
+            .into(),
+        item("Italic", A::ToggleTextItalic)
+            .enabled(can_italic)
+            .check(is_italic)
+            .into(),
         SEP,
         item("Glyphs", A::ShowPanel(P::Glyphs)).into(),
         sub(
@@ -1100,7 +1169,11 @@ fn type_menu(app: &StencilApp) -> Vec<MenuEntry<A>> {
                 ),
             ],
         ),
-        todo("Smart Punctuation…"),
+        when(
+            "Smart Punctuation…",
+            A::OpenSmartPunctuation,
+            app.engine.doc.shapes().any(|s| s.text.is_some()),
+        ),
         SEP,
         when("Create Outlines", A::TextToOutlines, text),
         when("Ungroup to Letters", A::TextUngroupLetters, text),
@@ -1197,7 +1270,13 @@ fn select(app: &StencilApp) -> Vec<MenuEntry<A>> {
         item("Select by Color…", A::ShowPanel(P::SelectByColor)).into(),
         SEP,
         item("Save Selection…", A::ShowPanel(P::Selections)).into(),
-        todo("Update Selection"),
+        when(
+            "Update Selection",
+            A::UpdateSelection,
+            any && app
+                .active_saved_selection
+                .is_some_and(|i| i < app.saved_selections.len()),
+        ),
         item("Edit Selection…", A::ShowPanel(P::Selections)).into(),
     ]
 }
@@ -1290,10 +1369,19 @@ fn view(app: &StencilApp) -> Vec<MenuEntry<A>> {
             .into(),
         todo("Pixel Preview"),
         todo("Trim View"),
-        todo("Presentation Mode"),
+        item("Presentation Mode", A::TogglePresentationMode)
+            .check(app.presentation_mode)
+            .into(),
         sub(
             "Screen Mode",
-            vec![todo("Normal Screen Mode"), todo("Full Screen Mode")],
+            vec![
+                item("Normal Screen Mode", A::SetScreenMode(false))
+                    .check(!app.fullscreen)
+                    .into(),
+                item("Full Screen Mode", A::SetScreenMode(true))
+                    .check(app.fullscreen)
+                    .into(),
+            ],
         ),
         SEP,
         item("Zoom In", A::ZoomIn)
@@ -1832,6 +1920,8 @@ mod tests {
             "Reverse Path Direction",
             "Add Anchor Points",
             "Join",
+            "Average & Join",
+            "Clean Up",
             "Break at Point",
             "Offset Path…",
             "Outline Stroke",
@@ -1876,6 +1966,8 @@ mod tests {
             "Clear Guides",
             "Paste in Back",
             "Create Outlines",
+            "Bold",
+            "Italic",
             "UPPERCASE",
             "lowercase",
             "Title Case",

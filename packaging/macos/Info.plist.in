@@ -45,6 +45,9 @@
   <!-- Required before the first CoreBluetooth call; without it macOS ends the app. -->
   <key>NSBluetoothAlwaysUsageDescription</key>
   <string>StencilCraft uses Bluetooth to find your cutting machine and send cut jobs to it.</string>
+  <!-- macOS 15 and later ask before an app reaches a device on the local network. -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>StencilCraft sends cut jobs to the plotter at the network address you type.</string>
   <key>NSHumanReadableCopyright</key>
   <string>Copyright © the StencilCraft authors. MIT OR Apache-2.0.</string>
 
@@ -65,6 +68,17 @@
     <dict>
       <key>CFBundleTypeName</key><string>DXF</string>
       <key>CFBundleTypeExtensions</key><array><string>dxf</string></array>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>CDR or CMX drawing</string>
+      <key>CFBundleTypeExtensions</key><array><string>cdr</string><string>cdt</string><string>cmx</string></array>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>HP-GL Plot</string>
+      <key>CFBundleTypeExtensions</key><array><string>plt</string><string>hpgl</string></array>
       <key>CFBundleTypeRole</key><string>Editor</string>
       <key>LSHandlerRank</key><string>Alternate</string>
     </dict>

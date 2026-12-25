@@ -672,9 +672,15 @@ impl Profile {
     /// The parameter summary shown under the profile name.
     pub fn summary(&self) -> String {
         let s = &self.settings;
+        // Focus shows only when a profile stores one: no catalog machine applies it yet.
+        let focus = if s.focus_mm == 0.0 {
+            String::new()
+        } else {
+            format!(" · focus {}", s.focus_mm)
+        };
         format!(
-            "{}% · {} mm/min · {}× · focus {} · kerf {}",
-            s.power, s.speed_mm_per_min, s.passes, s.focus_mm, s.kerf_mm
+            "{}% · {} mm/min · {}×{focus} · kerf {}",
+            s.power, s.speed_mm_per_min, s.passes, s.kerf_mm
         )
     }
 }

@@ -309,20 +309,14 @@ pub fn build_job(doc: &Document, options: &JobOptions) -> Result<CutJob> {
         if let Some(t) = options.test_cut.as_ref().filter(|t| t.mat == mat.index) {
             test_cut = test_cut_ops(mat, t, options.passes)?;
         }
-        let registration = if mat.key.print_then_cut {
-            let profile = machine(&layout.machine);
-            let style = options
-                .mats
-                .page
-                .marks
-                .or(profile.map(|p| p.marks))
-                .unwrap_or_default();
-            Some(Registration {
-                style,
-                marks: crate::print::registration_marks(&options.mats.page, style),
-            })
-        } else {
-            None
+        let registration = match machine(&layout.machine) {
+            Some(profile) if mat.key.print_then_cut => {
+                let style = options.mats.page.marks.unwrap_or(profile.marks);
+                let marks =
+                    crate::print::mat_marks(&options.mats.page, profile, style, &mat.placements)?;
+                Some(Registration { style, marks })
+            }
+            _ => None,
         };
         let (w, l) = (mat.width_mm, mat.length_mm);
         let finish = origin_map(options.origin, options.feed, w, l);

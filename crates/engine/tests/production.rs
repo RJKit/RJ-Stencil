@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use kurbo::BezPath;
+use serde_json::json;
 use stencilcraft_doc::CutStyle;
 use stencilcraft_engine::{Command, Effect, Engine, NestAlgorithm, ProductionEffect};
 use vectorcraft_geom::{FillRule, PathData};
@@ -824,4 +825,214 @@ fn replacing_shapes_keeps_operation_members_valid() {
     )
     .unwrap();
     assert_operations_sound(&engine, "uncombine");
+}
+
+/// Artwork is printed and cut the way up it has on the page, flattened or not.
+#[test]
+fn artwork_is_printed_and_cut_the_right_way_up() {
+    use kurbo::Shape as _;
+
+    // An L with its arms along the top and the left edge, so the bottom right is empty.
+    let mut l = BezPath::new();
+    l.move_to((20.0, 20.0));
+    for point in [
+        (50.0, 20.0),
+        (50.0, 25.0),
+        (25.0, 25.0),
+        (25.0, 50.0),
+        (20.0, 50.0),
+    ] {
+        l.line_to(point);
+    }
+    l.close_path();
+    let upright = |path: &BezPath, what: &str| {
+        let b = path.bounding_box();
+        let near = |x: f64, y: f64| path.contains(kurbo::Point::new(x, y));
+        assert!(near(b.x1 - 1.0, b.y0 + 1.0), "{what}: arm at the top");
+        assert!(near(b.x0 + 1.0, b.y1 - 1.0), "{what}: arm at the left");
+        assert!(
+            !near(b.x1 - 1.0, b.y1 - 1.0),
+            "{what}: gap at the bottom right"
+        );
+    };
+
+    let mut engine = Engine::default();
+    add(&mut engine, l.clone());
+    let job = stencilcraft_layout::build_job(&engine.doc, &Default::default()).unwrap();
+    upright(&job.mats[0].ops[0].path, "cut");
+
+    for flatten in [false, true] {
+        let mut engine = Engine::default();
+        let label = add(&mut engine, rect_path(10.0, 10.0, 60.0, 60.0));
+        let letter = add(&mut engine, l.clone());
+        for (id, color) in [(label, "#ffffff"), (letter, "#000000")] {
+            run(
+                &mut engine,
+                serde_json::json!({"command": "shapes.set-production", "params": {"ids": [id], "operation": "print-then-cut", "fill_color": color}}),
+            )
+            .unwrap();
+        }
+        if flatten {
+            run(
+                &mut engine,
+                serde_json::json!({"command": "shapes.flatten", "params": {"ids": [label, letter]}}),
+            )
+            .unwrap();
+        }
+        let options = stencilcraft_layout::PrintOptions {
+            bleed: false,
+            ..Default::default()
+        };
+        let sheets = stencilcraft_layout::print_sheets(&engine.doc, &options).unwrap();
+        let printed: Vec<_> = sheets
+            .iter()
+            .flat_map(|sheet| &sheet.items)
+            .filter(|item| item.color == "#000000")
+            .collect();
+        assert_eq!(printed.len(), 1);
+        upright(&printed[0].path, &format!("print, flattened: {flatten}"));
+    }
+}
+
+/// Commands for which it matters which shape is at the back go by the order Arrange sets, not by
+/// the order the shapes were drawn in.
+#[test]
+fn the_order_set_with_arrange_decides_which_shape_is_at_the_back() {
+    let restacked = || {
+        let mut engine = Engine::default();
+        let small = add(&mut engine, rect_path(30.0, 30.0, 20.0, 20.0));
+        let big = add(&mut engine, rect_path(10.0, 10.0, 60.0, 60.0));
+        for (id, color) in [(small, "#111111"), (big, "#222222")] {
+            run(
+                &mut engine,
+                json!({"command": "shapes.set-production", "params": {"ids": [id], "fill_color": color}}),
+            )
+            .unwrap();
+        }
+        run(
+            &mut engine,
+            json!({"command": "shapes.arrange", "params": {"ids": [big], "order": "back"}}),
+        )
+        .unwrap();
+        (engine, small, big)
+    };
+    let (_, small, big) = restacked();
+    let ids = json!([small, big]);
+    // The small square is cut out of the big one.
+    let (mut engine, ..) = restacked();
+    run(
+        &mut engine,
+        json!({"command": "shapes.combine", "params": {"ids": ids, "operation": "subtract"}}),
+    )
+    .unwrap();
+    assert!((total_area(&engine) - 3200.0).abs() < 0.1);
+
+    // A combined shape takes the operation of the one at the back.
+    let (mut engine, ..) = restacked();
+    run(
+        &mut engine,
+        json!({"command": "shapes.set-production", "params": {"ids": [big], "operation": "score"}}),
+    )
+    .unwrap();
+    let Effect::ShapeAdded { id } = run(
+        &mut engine,
+        json!({"command": "shapes.combine", "params": {"ids": ids, "operation": "subtract"}}),
+    )
+    .unwrap() else {
+        panic!("combine adds one shape");
+    };
+    assert_eq!(
+        engine.doc.operation_of_shape(id).map(|o| o.kind),
+        Some(stencilcraft_doc::OperationKind::Score)
+    );
+
+    // One shape is left: the one at the back keeps its id.
+    for command in ["shapes.weld", "shapes.make-compound"] {
+        let (mut engine, ..) = restacked();
+        run(
+            &mut engine,
+            json!({"command": command, "params": {"ids": ids}}),
+        )
+        .unwrap();
+        assert!(engine.doc.get_shape(big).is_some(), "{command}");
+        assert!(engine.doc.get_shape(small).is_none(), "{command}");
+    }
+
+    // A flattened image paints the small square over the big one.
+    let (mut engine, ..) = restacked();
+    let Effect::ShapeAdded { id } = run(
+        &mut engine,
+        json!({"command": "shapes.flatten", "params": {"ids": ids}}),
+    )
+    .unwrap() else {
+        panic!("flatten adds one shape");
+    };
+    let group = engine.doc.get_shape(id).unwrap().production.group.clone();
+    let painted: Vec<u64> = group.unwrap().members.iter().map(|m| m.id).collect();
+    assert_eq!(painted, [big, small]);
+
+    // Where the two overlap, a slice takes the colour of the one in front.
+    let (mut engine, ..) = restacked();
+    run(
+        &mut engine,
+        json!({"command": "shapes.slice", "params": {"a": small, "b": big}}),
+    )
+    .unwrap();
+    let overlap = engine
+        .doc
+        .shapes()
+        .find(|s| (area(&s.path) - 400.0).abs() < 0.1)
+        .unwrap();
+    assert_eq!(overlap.production.fill_color.as_deref(), Some("#111111"));
+
+    // Copies are stacked like the originals.
+    for commands in [
+        vec![json!({"command": "shapes.duplicate", "params": {"ids": ids}})],
+        vec![
+            json!({"command": "clipboard.copy", "params": {"ids": ids}}),
+            json!({"command": "clipboard.paste", "params": {}}),
+        ],
+    ] {
+        let (mut engine, ..) = restacked();
+        for command in &commands {
+            run(&mut engine, command.clone()).unwrap();
+        }
+        let members = &engine.doc.layers[0].members;
+        let areas: Vec<f64> = members
+            .iter()
+            .filter(|id| ![small, big].contains(id))
+            .map(|id| area(&engine.doc.get_shape(*id).unwrap().path).round())
+            .collect();
+        assert_eq!(areas, [3600.0, 400.0], "{commands:?}");
+    }
+}
+
+/// `shape.boolean` and Pathfinder with two shapes that overlap at a corner, the first one drawn
+/// brought to the front.
+#[test]
+fn boolean_and_pathfinder_go_by_the_order_set_with_arrange() {
+    use stencilcraft_doc::OperationKind;
+
+    for command in [
+        json!({"command": "shape.boolean", "params": {"a": 2, "b": 1, "operation": "difference"}}),
+        json!({"command": "shape.pathfinder", "params": {"ids": [1, 2], "operation": "difference"}}),
+    ] {
+        let mut engine = Engine::default();
+        let front = add(&mut engine, rect_path(0.0, 0.0, 20.0, 20.0));
+        let back = add(&mut engine, rect_path(10.0, 10.0, 60.0, 60.0));
+        assert_eq!([front, back], [1, 2]);
+        for step in [
+            json!({"command": "shapes.set-production", "params": {"ids": [back], "operation": "engrave"}}),
+            json!({"command": "shapes.arrange", "params": {"ids": [front], "order": "front"}}),
+        ] {
+            run(&mut engine, step).unwrap();
+        }
+        let Effect::ShapesAdded { ids } = run(&mut engine, command.clone()).unwrap() else {
+            panic!("{command} adds shapes");
+        };
+        assert_eq!(ids.len(), 1, "{command}");
+        assert!((total_area(&engine) - 3500.0).abs() < 0.1, "{command}");
+        let kind = engine.doc.operation_of_shape(ids[0]).map(|o| o.kind);
+        assert_eq!(kind, Some(OperationKind::Engrave), "{command}");
+    }
 }

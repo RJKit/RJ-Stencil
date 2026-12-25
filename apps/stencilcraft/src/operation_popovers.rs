@@ -5,11 +5,11 @@ use craft_theme::{ControlSize, Srgba};
 use craft_ui::buttons::Button;
 use craft_ui::choice::Checkbox;
 use craft_ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Trigger};
-use craft_ui::display::Text;
+use craft_ui::display::{Shade, Text};
 use craft_ui::layout_components::Row;
 use craft_ui::menu::{Menu, MenuItem};
 use craft_ui::pickers::Select;
-use craft_ui::text::{NumberField, TextField};
+use craft_ui::text::{DetailText, NumberField, TextField};
 use eframe::egui;
 use stencilcraft_engine::Command;
 use stencilcraft_engine::document::DocumentCommand;
@@ -324,6 +324,7 @@ impl StencilApp {
                 .map(|preset| Entry::new(preset.kind(), preset.label()))
                 .collect();
         let mut strategy = op.effective_strategy();
+        let focus_unsupported = crate::machine_catalog::focus_unsupported(self.send.model);
         let _ = craft_ui::popover::Popover::new("Operation settings", Bind::bound(&mut open))
             .opened_by(&anchor)
             .show(ui, |ui, _| {
@@ -346,7 +347,8 @@ impl StencilApp {
                               label: &str,
                               value: &mut f64,
                               range: std::ops::RangeInclusive<f64>,
-                              unit: &str|
+                              unit: &str,
+                              enabled: bool|
                  -> bool {
                     let _ = Text::new(label.to_owned()).show(ui);
                     let (shown, range, unit, per) = panels::in_display(*value, range, unit);
@@ -355,6 +357,7 @@ impl StencilApp {
                         .range(range)
                         .max_decimals(3)
                         .unit(panels::unit_text(unit))
+                        .enabled(enabled)
                         .show(ui);
                     if let Some(v) = crate::committed_number(&edit.events) {
                         *value = v / per;
@@ -364,7 +367,7 @@ impl StencilApp {
                     }
                 };
                 Row::new().show(ui, |ui, _| {
-                    number(ui, "Power", &mut settings.power, 0.0..=100.0, "{n}%")
+                    number(ui, "Power", &mut settings.power, 0.0..=100.0, "{n}%", true)
                 });
                 let _ =
                     Text::new("For G-code, 0% power and 1 pass use the export defaults.").show(ui);
@@ -375,6 +378,7 @@ impl StencilApp {
                         &mut settings.speed_mm_per_min,
                         0.0..=100_000.0,
                         "{n} mm/min",
+                        true,
                     );
                 });
                 Row::new().show(ui, |ui, _| {
@@ -396,7 +400,13 @@ impl StencilApp {
                         &mut settings.focus_mm,
                         -100.0..=100.0,
                         "{n} mm",
-                    )
+                        focus_unsupported.is_none(),
+                    );
+                    if let Some(why) = &focus_unsupported {
+                        let _ = DetailText::new("(i)", why.clone())
+                            .shade(Shade::Muted)
+                            .show(ui);
+                    }
                 });
                 // Kerf offsets a contour; a Fill or Raster pass has none to offset.
                 if !matches!(
@@ -404,7 +414,14 @@ impl StencilApp {
                     stencilcraft_doc::Strategy::Fill | stencilcraft_doc::Strategy::Raster
                 ) {
                     Row::new().show(ui, |ui, _| {
-                        number(ui, "Kerf", &mut settings.kerf_mm, 0.0..=10.0, "{n} mm")
+                        number(
+                            ui,
+                            "Kerf",
+                            &mut settings.kerf_mm,
+                            0.0..=10.0,
+                            "{n} mm",
+                            true,
+                        )
                     });
                 }
                 if Button::new("Close")

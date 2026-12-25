@@ -518,6 +518,13 @@ fn ungroup_to_letters_and_lines_keeps_everything_in_place() {
         for (a, b) in p.iter().zip(&q) {
             assert!(a.distance(*b) < 1e-3, "{a:?} {b:?}");
         }
+        // All of it stays in the operations the text was in.
+        let op = engine.doc.operation_of_shape(id).unwrap();
+        assert!(
+            all.iter().all(|i| op.members.contains(i)),
+            "{:?}",
+            op.members
+        );
         // Each letter is live text of its own.
         let one = engine
             .doc
@@ -957,5 +964,147 @@ fn change_case_converts_live_text_and_undoes() {
                 case: TextCase::Upper,
             })
             .is_err()
+    );
+}
+
+#[test]
+fn replace_all_replaces_across_live_text_and_undoes() {
+    let mut engine = Engine::default();
+    let a = add(&mut engine, spec("Cut vinyl, cut paper", pen()));
+    let b = add(&mut engine, spec("CUT faster", pen()));
+    let locked = add(&mut engine, spec("cut locked", pen()));
+    engine
+        .run(Command::ShapesSetLocked {
+            ids: vec![locked],
+            locked: true,
+        })
+        .unwrap();
+
+    // Case-insensitive literal replace skips locked shapes when ids is empty.
+    let cmd: Command = serde_json::from_value(serde_json::json!({
+        "command": "text.replace-all",
+        "params": {
+            "find": "cut",
+            "replace": "score",
+            "options": { "literal": true }
+        }
+    }))
+    .unwrap();
+    let Effect::ShapesEdited { ids } = engine.run(cmd).unwrap() else {
+        panic!("expected ShapesEdited");
+    };
+    assert_eq!(ids, vec![a, b]);
+    assert_eq!(
+        engine.doc.get_shape(a).unwrap().text.as_ref().unwrap().text,
+        "score vinyl, score paper"
+    );
+    assert_eq!(
+        engine.doc.get_shape(b).unwrap().text.as_ref().unwrap().text,
+        "score faster"
+    );
+    assert_eq!(
+        engine
+            .doc
+            .get_shape(locked)
+            .unwrap()
+            .text
+            .as_ref()
+            .unwrap()
+            .text,
+        "cut locked"
+    );
+
+    // Whole-word case-sensitive replace only updates exact word matches.
+    let Effect::ShapesEdited { ids } = engine
+        .run(Command::TextReplaceAll(TextReplaceAll {
+            find: "score".to_string(),
+            replace: "engrave".to_string(),
+            options: FindOptions {
+                match_case: true,
+                whole_word: true,
+                literal: true,
+                ..Default::default()
+            },
+            ids: vec![a],
+        }))
+        .unwrap()
+    else {
+        panic!("expected ShapesEdited");
+    };
+    assert_eq!(ids, vec![a]);
+    assert_eq!(
+        engine.doc.get_shape(a).unwrap().text.as_ref().unwrap().text,
+        "engrave vinyl, engrave paper"
+    );
+
+    // One undo reverts the second replace, a second undo reverts the first across both shapes.
+    assert!(engine.undo());
+    assert_eq!(
+        engine.doc.get_shape(a).unwrap().text.as_ref().unwrap().text,
+        "score vinyl, score paper"
+    );
+    assert!(engine.undo());
+    assert_eq!(
+        engine.doc.get_shape(a).unwrap().text.as_ref().unwrap().text,
+        "Cut vinyl, cut paper"
+    );
+    assert_eq!(
+        engine.doc.get_shape(b).unwrap().text.as_ref().unwrap().text,
+        "CUT faster"
+    );
+
+    // Rejects empty find pattern cleanly.
+    assert!(
+        engine
+            .run(Command::TextReplaceAll(TextReplaceAll {
+                find: String::new(),
+                replace: "x".to_string(),
+                options: FindOptions::default(),
+                ids: Vec::new(),
+            }))
+            .is_err()
+    );
+}
+
+#[test]
+fn smart_punctuation_converts_quotes_dashes_and_ellipses_and_undoes() {
+    assert_eq!(
+        apply_smart_punctuation(r#""Hello" -- '90s & 'world'...---done"#, true, true, true),
+        "\u{201C}Hello\u{201D} \u{2013} \u{2019}90s & \u{2018}world\u{2019}\u{2026}\u{2014}done"
+    );
+
+    let mut engine = Engine::default();
+    let id = add(&mut engine, spec(r#"It's "clean" -- wait..."#, pen()));
+    let cmd: Command = serde_json::from_value(serde_json::json!({
+        "command": "text.smart-punctuation",
+        "params": {}
+    }))
+    .unwrap();
+    let Effect::ShapesEdited { ids } = engine.run(cmd).unwrap() else {
+        panic!("expected ShapesEdited");
+    };
+    assert_eq!(ids, vec![id]);
+    assert_eq!(
+        engine
+            .doc
+            .get_shape(id)
+            .unwrap()
+            .text
+            .as_ref()
+            .unwrap()
+            .text,
+        "It\u{2019}s \u{201C}clean\u{201D} \u{2013} wait\u{2026}"
+    );
+    assert!(engine.undo());
+    assert_eq!(
+        engine
+            .doc
+            .get_shape(id)
+            .unwrap()
+            .text
+            .as_ref()
+            .unwrap()
+            .text,
+        r#"It's "clean" -- wait..."#
     );
 }

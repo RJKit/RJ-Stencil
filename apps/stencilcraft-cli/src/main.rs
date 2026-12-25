@@ -4,7 +4,7 @@
 //! - `run --in FILE [--apply-kerf MM] [--tile-sheet WxH] [--overlap MM] --export OUT[.svg|.svgz|.dxf|.gcode]`
 //! - `tile-preview --in FILE --sheet WxH --out PAGE.svg` — every sheet on one page
 //! - `import-svg --in FILE.svg|svgz --out FILE.stencilcraft` — import SVG into the native document format
-//! - `import --in FILE --out DOC` — SVG/DXF/PDF/EPS/AI vectors or a raster image to place
+//! - `import --in FILE --out DOC` — SVG/DXF/CDR/CMX/HP-GL/PDF/EPS/AI vectors or a raster image to place
 //!   (`.studio` / `.studio3` Silhouette Studio documents are read by `crates/studio`)
 //! - `trace --in IMAGE|DOC --out DOC [options]` — trace a placed image into cut contours
 //! - `mcp [--control PORT]` — MCP and legacy JSON-lines control on stdio (see docs/mcp.md);
@@ -328,7 +328,9 @@ fn print_help() {
     println!("stencilcraft-cli — StencilCraft headless tools");
     println!();
     println!("  run --in FILE [--apply-kerf MM] [--tile-sheet WxH] [--overlap MM]");
-    println!("      [--tile-prefix PREFIX] [--tile-marks] --export OUT");
+    println!(
+        "      [--tile-prefix PREFIX] [--tile-marks] [--tile-bounds page|artwork] --export OUT"
+    );
     println!(
         "      Export is .svg, .svgz, .dxf, .gcode, .pdf, .png or .jpg (--dpi N, default 300);"
     );
@@ -339,7 +341,7 @@ fn print_help() {
     println!("      --passes N --ramp --laser-mode dynamic|constant.");
     println!("      --preview prints a per-operation summary of a .gcode export.");
     println!("  tile-preview --in FILE --sheet WxH --out PAGE.svg");
-    println!("      [--overlap MM] [--columns N] [--scale N] [--marks]");
+    println!("      [--overlap MM] [--columns N] [--scale N] [--marks] [--bounds page|artwork]");
     println!("      Every sheet of the tiling on one framed page, for inspection before cutting.");
     println!("  import-svg --in FILE.svg|FILE.svgz --out FILE.stencilcraft");
     println!("  import --in FILE --out FILE.stencilcraft [--fit-page ...] [--dpi N]");

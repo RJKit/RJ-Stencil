@@ -34,6 +34,7 @@ pub(crate) fn action_available(action: Action) -> bool {
     !matches!(
         action,
         Action::OpenRecent(_)
+            | Action::ShowInFolder
             | Action::SaveAsDoc
             | Action::SaveCopyDoc
             | Action::RevertDoc
@@ -52,6 +53,7 @@ pub(crate) fn action_available(action: Action) -> bool {
             | Action::CancelSend
             | Action::LoadOnMat(_)
             | Action::Print
+            | Action::SetScreenMode(_)
             | Action::NotYet
             | Action::ShowPanel(WorkspacePanel::Library)
     )

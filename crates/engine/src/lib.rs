@@ -10,6 +10,7 @@
 
 pub mod hardware;
 pub use hardware::HardwareCommand;
+pub mod barcode;
 pub mod cut_tools;
 pub mod document;
 pub mod generate;
@@ -175,7 +176,7 @@ pub enum Command {
         b: u64,
         operation: BooleanOperation,
     },
-    /// Apply a VectorCraft Pathfinder operation to selected shapes in document order.
+    /// Apply a VectorCraft Pathfinder operation to selected shapes, from back to front.
     #[serde(rename = "shape.pathfinder")]
     ShapePathfinder {
         ids: Vec<u64>,
@@ -428,6 +429,51 @@ pub enum Command {
         #[serde(default)]
         b_end: Option<PathEnd>,
     },
+    /// Average the endpoints of two open contours (or both ends of one open contour) to their
+    /// midpoint and fuse them into a single node (`Object › Path › Average & Join`).
+    #[serde(rename = "path.average-and-join")]
+    PathAverageAndJoin {
+        a: u64,
+        #[serde(default)]
+        a_contour: usize,
+        b: u64,
+        #[serde(default)]
+        b_contour: usize,
+        #[serde(default)]
+        a_end: Option<PathEnd>,
+        #[serde(default)]
+        b_end: Option<PathEnd>,
+    },
+    /// Remove stray points (isolated move points with no drawing segments) and empty contours
+    /// from the document, or from `ids` when non-empty (`Object › Path › Clean Up`).
+    #[serde(rename = "path.clean-up")]
+    PathCleanUp {
+        #[serde(default)]
+        ids: Vec<u64>,
+    },
+    /// Split each target shape's bounding box into a `rows × columns` grid of cut rectangles
+    /// (`Object › Path › Split Into Grid…`).
+    #[serde(rename = "path.split-into-grid")]
+    PathSplitIntoGrid {
+        ids: Vec<u64>,
+        rows: u32,
+        columns: u32,
+        #[serde(default)]
+        row_gutter_mm: f64,
+        #[serde(default)]
+        col_gutter_mm: f64,
+    },
+    /// Add corner crop/trim marks around the union bounding box of `ids` (or all visible shapes
+    /// when `ids` is empty) (`Object › Create Trim Marks`).
+    #[serde(rename = "shapes.create-trim-marks")]
+    ShapesCreateTrimMarks {
+        #[serde(default)]
+        ids: Vec<u64>,
+        #[serde(default = "default_trim_mark_length_mm")]
+        length_mm: f64,
+        #[serde(default = "default_trim_mark_offset_mm")]
+        offset_mm: f64,
+    },
     /// Close an open contour (coincident ends merge, otherwise a closing line is added).
     #[serde(rename = "path.close")]
     PathClose {
@@ -580,6 +626,9 @@ pub enum Command {
         ids: Vec<u64>,
     },
     // Generators and effects: params and behaviour in `generate.rs` and `docs/mcp.md`.
+    /// Add one filled compound path, preserving the quiet margin inside the requested box.
+    #[serde(rename = "generate.barcode")]
+    GenerateBarcode(barcode::Barcode),
     #[serde(rename = "generate.shape")]
     GenerateShape(generate::ShapeArgs),
     #[serde(rename = "generate.score-line")]
@@ -627,6 +676,12 @@ pub enum Command {
     /// Convert the letter case of one or more live text objects in place.
     #[serde(rename = "text.change-case")]
     TextChangeCase { ids: Vec<u64>, case: text::TextCase },
+    /// Find and replace text across live text objects in place.
+    #[serde(rename = "text.replace-all")]
+    TextReplaceAll(text::TextReplaceAll),
+    /// Convert straight quotes, double/triple hyphens and ellipses into typographic punctuation.
+    #[serde(rename = "text.smart-punctuation")]
+    TextSmartPunctuation(text::TextSmartPunctuation),
     /// Keep the outlines as plain cut paths; the text is no longer editable.
     #[serde(rename = "text.to-outlines")]
     TextToOutlines { ids: Vec<u64> },
@@ -730,6 +785,14 @@ pub enum Side {
 
 fn default_miter_limit() -> f64 {
     stencilcraft_kerf::DEFAULT_MITER_LIMIT
+}
+
+fn default_trim_mark_length_mm() -> f64 {
+    6.0
+}
+
+fn default_trim_mark_offset_mm() -> f64 {
+    2.0
 }
 
 /// Largest `count` a replicate command accepts, and most shapes one may add.
@@ -1029,6 +1092,9 @@ impl Engine {
             Command::DocumentNew { .. }
                 | Command::DocumentSetBoard { .. }
                 | Command::ShapeSetPath { .. }
+                // A result with holes is one shape here, but a compound path in the session.
+                | Command::ShapeBoolean { .. }
+                | Command::ShapePathfinder { .. }
                 | Command::ShapeImportArtwork { .. }
                 | Command::ShapesSetStyle { .. }
                 | Command::LayerSetVisible { .. }
@@ -1050,6 +1116,10 @@ impl Engine {
                 | Command::ImageRectify { .. }
                 | Command::PathBreak { .. }
                 | Command::PathJoin { .. }
+                | Command::PathAverageAndJoin { .. }
+                | Command::PathCleanUp { .. }
+                | Command::PathSplitIntoGrid { .. }
+                | Command::ShapesCreateTrimMarks { .. }
                 | Command::PathClose { .. }
                 | Command::PathAverageNodes { .. }
                 | Command::PathMergeNodes { .. }
@@ -1072,6 +1142,8 @@ impl Engine {
                 | Command::TextAdd(_)
                 | Command::TextEdit(_)
                 | Command::TextChangeCase { .. }
+                | Command::TextReplaceAll(_)
+                | Command::TextSmartPunctuation(_)
                 | Command::TextToOutlines { .. }
                 | Command::TextUngroup { .. }
                 | Command::TextMonogram(_)
@@ -1119,6 +1191,10 @@ impl Engine {
                         })?;
                 }
                 if rebuild_session {
+                    // These commands edit the document directly. A shape they used up must not stay
+                    // in a layer or an operation: `validate` rejects that, so every export would
+                    // fail. Groups keep it, because Uncombine and Unflatten bring it back.
+                    self.doc.prune_members();
                     self.sync_session_from_doc();
                     self.history.rebase_to_snapshots();
                 }
@@ -1510,11 +1586,7 @@ impl Engine {
                         "shape.pathfinder: shape ids must be unique".to_string(),
                     ));
                 }
-                let ordered_ids: Vec<u64> = self
-                    .doc
-                    .shapes()
-                    .filter_map(|shape| requested.contains(&shape.id).then_some(shape.id))
-                    .collect();
+                let ordered_ids = document::back_to_front(&self.doc, requested);
                 if ordered_ids.len() != ids.len() {
                     let missing = ids
                         .iter()
@@ -2040,6 +2112,27 @@ impl Engine {
                 a_end,
                 b_end,
             } => self.join_paths((a, a_contour, a_end), (b, b_contour, b_end)),
+            Command::PathAverageAndJoin {
+                a,
+                a_contour,
+                b,
+                b_contour,
+                a_end,
+                b_end,
+            } => self.average_and_join_paths((a, a_contour, a_end), (b, b_contour, b_end)),
+            Command::PathCleanUp { ids } => self.clean_up_paths(&ids),
+            Command::PathSplitIntoGrid {
+                ids,
+                rows,
+                columns,
+                row_gutter_mm,
+                col_gutter_mm,
+            } => self.split_into_grid(&ids, rows, columns, row_gutter_mm, col_gutter_mm),
+            Command::ShapesCreateTrimMarks {
+                ids,
+                length_mm,
+                offset_mm,
+            } => self.create_trim_marks(&ids, length_mm, offset_mm),
             Command::PathClose { id, contour } => {
                 self.edit_anchors(id, "path.close", |p| path_edit::close(p, contour))
             }
@@ -2208,6 +2301,7 @@ impl Engine {
             | Command::SelectSameFill { .. }
             | Command::SelectSameStroke { .. }
             | Command::SelectInverse { .. } => self.query(&command),
+            Command::GenerateBarcode(args) => self.add_barcode(args),
             Command::GenerateShape(_)
             | Command::GenerateScoreLine(_)
             | Command::GenerateFill(_)
@@ -2229,6 +2323,8 @@ impl Engine {
             command @ (Command::TextAdd(_)
             | Command::TextEdit(_)
             | Command::TextChangeCase { .. }
+            | Command::TextReplaceAll(_)
+            | Command::TextSmartPunctuation(_)
             | Command::TextToOutlines { .. }
             | Command::TextUngroup { .. }
             | Command::TextFonts { .. }
@@ -2444,6 +2540,317 @@ impl Engine {
         Ok(Effect::ShapesEdited { ids: vec![a] })
     }
 
+    /// `path.average-and-join`: average two open ends to their midpoint and fuse them.
+    fn average_and_join_paths(
+        &mut self,
+        (a, a_contour, a_end): (u64, usize, Option<PathEnd>),
+        (b, b_contour, b_end): (u64, usize, Option<PathEnd>),
+    ) -> Result<Effect, EngineError> {
+        const NAME: &str = "path.average-and-join";
+        let anchors = |engine: &Self, id: u64| {
+            engine
+                .doc
+                .get_shape(id)
+                .map(|shape| AnchorPath::from_bezpath(&shape.path))
+                .ok_or_else(|| EngineError::Invalid(format!("{NAME}: no shape has id {id}")))
+        };
+        let contour = |path: &AnchorPath, id: u64, c: usize| {
+            path.subpaths.get(c).cloned().ok_or_else(|| {
+                EngineError::Invalid(format!("{NAME}: shape {id} has no contour {c}"))
+            })
+        };
+        let path_a = anchors(self, a)?;
+        if a == b && a_contour == b_contour {
+            let closed = path_edit::average_and_close(contour(&path_a, a, a_contour)?)
+                .map_err(|e| EngineError::Invalid(format!("{NAME}: {e}")))?;
+            return self.edit_anchors(a, NAME, |p| {
+                if let Some(slot) = p.subpaths.get_mut(a_contour) {
+                    *slot = closed;
+                }
+                Ok(())
+            });
+        }
+        let path_b = anchors(self, b)?;
+        let joined = path_edit::average_and_join(
+            contour(&path_a, a, a_contour)?,
+            a_end,
+            contour(&path_b, b, b_contour)?,
+            b_end,
+        )
+        .map_err(|e| EngineError::Invalid(format!("{NAME}: {e}")))?;
+        self.edit_anchors(a, NAME, |p| {
+            if let Some(slot) = p.subpaths.get_mut(a_contour) {
+                *slot = joined;
+            }
+            if a == b {
+                p.subpaths.remove(b_contour);
+            }
+            Ok(())
+        })?;
+        if a != b {
+            let mut rest = path_b;
+            rest.subpaths.remove(b_contour);
+            if rest.subpaths.is_empty() {
+                self.remove_shape_references(b);
+            } else if let Some(shape) = self.doc.get_shape_mut(b) {
+                shape.path = rest.to_bezpath();
+            }
+        }
+        Ok(Effect::ShapesEdited { ids: vec![a] })
+    }
+
+    fn remove_shape_references(&mut self, id: u64) {
+        for layer in &mut self.doc.layers {
+            layer.members.retain(|m| *m != id);
+        }
+        for op in &mut self.doc.operations {
+            op.members.retain(|m| *m != id);
+        }
+        for group in &mut self.doc.groups {
+            group
+                .children
+                .retain(|c| !matches!(c, stencilcraft_doc::GroupChild::Shape(s) if *s == id));
+        }
+        self.doc.groups.retain(|g| !g.children.is_empty());
+        self.doc.shapes.retain(|s| s.id != id);
+    }
+
+    /// `path.clean-up`: drop stray move points and empty contours from the document or `ids`.
+    fn clean_up_paths(&mut self, ids: &[u64]) -> Result<Effect, EngineError> {
+        const NAME: &str = "path.clean-up";
+        let targets: Vec<u64> = if ids.is_empty() {
+            self.doc
+                .shapes()
+                .filter(|s| !s.locked && s.text.is_none())
+                .map(|s| s.id)
+                .collect()
+        } else {
+            let unique = unique_ids(ids, NAME)?;
+            for id in &unique {
+                if self.doc.get_shape(*id).is_none() {
+                    return Err(EngineError::Invalid(format!(
+                        "{NAME}: no shape has id {id}"
+                    )));
+                }
+            }
+            unique
+        };
+        let mut removed = Vec::new();
+        let mut edited = Vec::new();
+        for id in targets {
+            let Some(shape) = self.doc.get_shape(id) else {
+                continue;
+            };
+            if shape.text.is_some() {
+                continue;
+            }
+            let (cleaned, dropped) = path_edit::clean_up_bezpath(&shape.path);
+            if cleaned.elements().is_empty() {
+                removed.push(id);
+            } else if dropped > 0 {
+                if let Some(shape) = self.doc.get_shape_mut(id) {
+                    shape.path = cleaned;
+                }
+                edited.push(id);
+            }
+        }
+        if removed.is_empty() && edited.is_empty() {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: no stray points or empty contours found"
+            )));
+        }
+        for id in &removed {
+            self.remove_shape_references(*id);
+        }
+        if !removed.is_empty() {
+            Ok(Effect::ShapesRemoved { ids: removed })
+        } else {
+            Ok(Effect::ShapesEdited { ids: edited })
+        }
+    }
+
+    /// `path.split-into-grid`: replace each selected shape's bounding box with a `rows × columns`
+    /// grid of rectangle cut shapes.
+    fn split_into_grid(
+        &mut self,
+        ids: &[u64],
+        rows: u32,
+        columns: u32,
+        row_gutter_mm: f64,
+        col_gutter_mm: f64,
+    ) -> Result<Effect, EngineError> {
+        const NAME: &str = "path.split-into-grid";
+        const MAX_DIM: u32 = 100;
+        const MAX_TOTAL_CELLS: usize = 2_000;
+        let ids = unique_ids(ids, NAME)?;
+        if !(1..=MAX_DIM).contains(&rows) || !(1..=MAX_DIM).contains(&columns) {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: rows and columns must be between 1 and {MAX_DIM}"
+            )));
+        }
+        let cells_per_shape = (rows as usize).saturating_mul(columns as usize);
+        if cells_per_shape < 2 {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: grid must have at least 2 cells"
+            )));
+        }
+        if ids.len().saturating_mul(cells_per_shape) > MAX_TOTAL_CELLS {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: grid would create more than {MAX_TOTAL_CELLS} shapes"
+            )));
+        }
+        if !row_gutter_mm.is_finite()
+            || !col_gutter_mm.is_finite()
+            || row_gutter_mm < 0.0
+            || col_gutter_mm < 0.0
+        {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: gutters must be finite and non-negative"
+            )));
+        }
+        let mut plans = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let shape = self
+                .doc
+                .get_shape(*id)
+                .ok_or_else(|| EngineError::Invalid(format!("{NAME}: no shape has id {id}")))?;
+            let bounds = kurbo::Shape::bounding_box(&shape.path);
+            if bounds.width() <= 1e-4 || bounds.height() <= 1e-4 {
+                return Err(EngineError::Invalid(format!(
+                    "{NAME}: shape {id} has zero width or height"
+                )));
+            }
+            let total_col_gutter = col_gutter_mm * f64::from(columns - 1);
+            let total_row_gutter = row_gutter_mm * f64::from(rows - 1);
+            let cell_w = (bounds.width() - total_col_gutter) / f64::from(columns);
+            let cell_h = (bounds.height() - total_row_gutter) / f64::from(rows);
+            if !cell_w.is_finite() || !cell_h.is_finite() || cell_w <= 1e-4 || cell_h <= 1e-4 {
+                return Err(EngineError::Invalid(format!(
+                    "{NAME}: gutters exceed the bounds of shape {id}"
+                )));
+            }
+            let layer_index = self
+                .doc
+                .layers
+                .iter()
+                .position(|l| l.members.contains(id))
+                .unwrap_or(0);
+            let op_ids: Vec<u64> = self
+                .doc
+                .operations
+                .iter()
+                .filter(|op| op.members.contains(id))
+                .map(|op| op.id)
+                .collect();
+            let production = shape.production.clone();
+            plans.push((*id, bounds, cell_w, cell_h, layer_index, op_ids, production));
+        }
+        let mut added = Vec::with_capacity(ids.len() * cells_per_shape);
+        for (old_id, bounds, cell_w, cell_h, layer_index, op_ids, production) in plans {
+            let mut created_for_shape = Vec::with_capacity(cells_per_shape);
+            for r in 0..rows {
+                for c in 0..columns {
+                    let x0 = bounds.x0 + f64::from(c) * (cell_w + col_gutter_mm);
+                    let y0 = bounds.y0 + f64::from(r) * (cell_h + row_gutter_mm);
+                    let mut path = BezPath::new();
+                    path.move_to((x0, y0));
+                    path.line_to((x0 + cell_w, y0));
+                    path.line_to((x0 + cell_w, y0 + cell_h));
+                    path.line_to((x0, y0 + cell_h));
+                    path.close_path();
+                    let new_id = self.doc.push_shape(layer_index, path)?.id;
+                    if let Some(shape) = self.doc.get_shape_mut(new_id) {
+                        shape.production = production.clone();
+                    }
+                    created_for_shape.push(new_id);
+                }
+            }
+            for op_id in op_ids {
+                document::op_add_members(&mut self.doc, op_id, &created_for_shape);
+            }
+            self.remove_shape_references(old_id);
+            added.extend(created_for_shape);
+        }
+        Ok(Effect::ShapesAdded { ids: added })
+    }
+
+    /// `shapes.create-trim-marks`: add eight corner crop lines around the union bounds of `ids`
+    /// (or all visible shapes when `ids` is empty).
+    fn create_trim_marks(
+        &mut self,
+        ids: &[u64],
+        length_mm: f64,
+        offset_mm: f64,
+    ) -> Result<Effect, EngineError> {
+        const NAME: &str = "shapes.create-trim-marks";
+        if !length_mm.is_finite() || !(0.5..=100.0).contains(&length_mm) {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: length_mm must be between 0.5 and 100.0"
+            )));
+        }
+        if !offset_mm.is_finite() || !(0.0..=50.0).contains(&offset_mm) {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: offset_mm must be between 0.0 and 50.0"
+            )));
+        }
+        let target_ids: Vec<u64> = if ids.is_empty() {
+            self.doc
+                .shapes()
+                .filter(|s| !s.hidden)
+                .map(|s| s.id)
+                .collect()
+        } else {
+            unique_ids(ids, NAME)?
+        };
+        let mut union: Option<kurbo::Rect> = None;
+        for id in &target_ids {
+            let shape = self
+                .doc
+                .get_shape(*id)
+                .ok_or_else(|| EngineError::Invalid(format!("{NAME}: no shape has id {id}")))?;
+            let b = kurbo::Shape::bounding_box(&shape.path);
+            if b.width() <= 0.0 && b.height() <= 0.0 {
+                continue;
+            }
+            union = Some(match union {
+                Some(acc) => acc.union(b),
+                None => b,
+            });
+        }
+        let Some(b) = union else {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: no shapes with bounds to mark"
+            )));
+        };
+        let mut path = BezPath::new();
+        let corners = [
+            (b.x0, b.y0, -1.0, -1.0),
+            (b.x1, b.y0, 1.0, -1.0),
+            (b.x0, b.y1, -1.0, 1.0),
+            (b.x1, b.y1, 1.0, 1.0),
+        ];
+        for (cx, cy, dx, dy) in corners {
+            path.move_to((cx + dx * offset_mm, cy));
+            path.line_to((cx + dx * (offset_mm + length_mm), cy));
+            path.move_to((cx, cy + dy * offset_mm));
+            path.line_to((cx, cy + dy * (offset_mm + length_mm)));
+        }
+        let layer = self
+            .doc
+            .layers
+            .iter()
+            .rposition(|l| l.takes_new_shapes())
+            .unwrap_or(0);
+        let id = self.doc.push_shape(layer, path)?.id;
+        let op_id = document::ensure_operation(
+            &mut self.doc,
+            stencilcraft_doc::OperationKind::Cut,
+            stencilcraft_doc::OperationSettings::default(),
+        );
+        document::op_add_members(&mut self.doc, op_id, &[id]);
+        Ok(Effect::ShapeAdded { id })
+    }
+
     fn make_compound(&mut self, ids: &[u64]) -> Result<Effect, EngineError> {
         const NAME: &str = "shapes.make-compound";
         let requested: BTreeSet<u64> = unique_ids(ids, NAME)?.into_iter().collect();
@@ -2460,12 +2867,11 @@ impl Engine {
                 "{NAME}: no shape has id {id}"
             )));
         }
-        let ordered: Vec<(u64, BezPath)> = self
-            .doc
-            .shapes()
-            .filter(|shape| requested.contains(&shape.id))
-            .map(|shape| (shape.id, shape.path.clone()))
-            .collect();
+        let ordered: Vec<(u64, BezPath)> =
+            document::back_to_front(&self.doc, requested.iter().copied())
+                .into_iter()
+                .filter_map(|id| Some((id, self.doc.get_shape(id)?.path.clone())))
+                .collect();
         let Some(&(base, _)) = ordered.first() else {
             return Err(EngineError::Invalid(format!("{NAME}: nothing selected")));
         };
@@ -2735,6 +3141,7 @@ impl Engine {
         if let Some(layer) = self.doc.layers.get_mut(layer) {
             layer.members.splice(si + 1..si + 1, extra_members);
         }
+        document::share_operations(&mut self.doc, id, ids.get(1..).unwrap_or_default());
         self.doc.next_shape_id = next_id;
         Ok(ids)
     }
@@ -2990,7 +3397,7 @@ impl Engine {
                 "{command}: shape ids must be unique"
             )));
         }
-        // `ids` is a back-to-front stack. `shape.pathfinder` normalizes to document
+        // `ids` is a back-to-front stack. `shape.pathfinder` normalizes to
         // paint order; the two-object `shape.boolean` API preserves explicit a/b order.
         let inputs: Vec<_> = ids
             .iter()
@@ -3023,19 +3430,8 @@ impl Engine {
         let command_id = match operation {
             BooleanOperation::Union => "object.pathfinder.unite",
             BooleanOperation::Difference if command == "shape.boolean" => {
-                let paint_order: BTreeMap<u64, usize> = self
-                    .doc
-                    .shapes()
-                    .enumerate()
-                    .map(|(index, shape)| (shape.id, index))
-                    .collect();
-                let a_is_front = ids.first().zip(ids.get(1)).is_some_and(|(a, b)| {
-                    paint_order
-                        .get(a)
-                        .zip(paint_order.get(b))
-                        .is_some_and(|(a, b)| a > b)
-                });
-                if a_is_front {
+                let front = document::back_to_front(&self.doc, ids.iter().copied()).pop();
+                if front == ids.first().copied() {
                     "object.pathfinder.minusBack"
                 } else {
                     "object.pathfinder.minusFront"
@@ -3085,6 +3481,12 @@ impl Engine {
                     .then_some(shape.id)
             })
             .collect();
+        // The contours are new ones, so the numbers of hidden contours mean nothing any more.
+        for id in &result_ids {
+            if let Some(shape) = self.doc.get_shape_mut(*id) {
+                shape.production.hidden_contours.clear();
+            }
+        }
         if let Some(kind) = backmost_kind {
             for op in self.doc.operations.iter_mut() {
                 op.members.retain(|m| !result_ids.contains(m));
@@ -3171,7 +3573,7 @@ impl Engine {
         Ok(Effect::ShapesAdded { ids })
     }
 
-    /// Unique, existing shapes in document order.
+    /// Unique, existing shapes from back to front.
     fn selected_shapes(
         &self,
         ids: &[u64],
@@ -3184,11 +3586,9 @@ impl Engine {
                 "{command}: expected one or more unique shape ids"
             )));
         }
-        let requested: std::collections::BTreeSet<u64> = ids.iter().copied().collect();
-        let shapes = self
-            .doc
-            .shapes()
-            .filter(|shape| requested.contains(&shape.id))
+        let shapes = document::back_to_front(&self.doc, ids.iter().copied())
+            .into_iter()
+            .filter_map(|id| self.doc.get_shape(id))
             .map(|shape| {
                 (
                     shape.path.clone(),
@@ -3805,23 +4205,28 @@ impl Engine {
             let production = source_shape
                 .map(|shape| shape.production.clone())
                 .unwrap_or_default();
-            let style = source_shape
-                .map(|shape| document::style_of_shape(&self.doc, shape.id))
-                .unwrap_or(inferred_style);
-            let operation = document::op_of_style(style);
-            let shape_id =
-                if let Some(id) = existing_shape_id.filter(|id| old_shapes.contains_key(id)) {
-                    id
-                } else {
-                    let id = updated.next_shape_id;
-                    updated.next_shape_id = updated
-                        .next_shape_id
-                        .checked_add(1)
-                        .ok_or_else(|| EngineError::Internal("shape ids exhausted".to_string()))?;
-                    id
-                };
-            // Geometry lands on the VectorCraft layer it was drawn on; production
-            // membership is rebuilt from the style below.
+            let known_id = existing_shape_id.filter(|id| old_shapes.contains_key(id));
+            // A shape the document knows stays in the operations the user put it in, whatever
+            // their kind and number. Only a new one needs an operation.
+            let operation = if known_id.is_some() {
+                None
+            } else {
+                let style = source_shape
+                    .map(|shape| document::style_of_shape(&self.doc, shape.id))
+                    .unwrap_or(inferred_style);
+                document::op_of_style(style)
+            };
+            let shape_id = if let Some(id) = known_id {
+                id
+            } else {
+                let id = updated.next_shape_id;
+                updated.next_shape_id = updated
+                    .next_shape_id
+                    .checked_add(1)
+                    .ok_or_else(|| EngineError::Internal("shape ids exhausted".to_string()))?;
+                id
+            };
+            // Geometry lands on the VectorCraft layer it was drawn on.
             let target_layer = layer_index.min(updated.layers.len().saturating_sub(1));
             new_shapes.push((
                 target_layer,
@@ -4078,7 +4483,9 @@ fn edit_targets(command: &Command) -> Vec<u64> {
         | Command::PathSetSegment { id, .. }
         | Command::TextUngroup { id, .. } => vec![*id],
         Command::TextEdit(edit) => vec![edit.id],
-        Command::ShapeBoolean { a, b, .. } | Command::PathJoin { a, b, .. } => vec![*a, *b],
+        Command::ShapeBoolean { a, b, .. }
+        | Command::PathJoin { a, b, .. }
+        | Command::PathAverageAndJoin { a, b, .. } => vec![*a, *b],
         Command::ObjectsRemove { shape_ids, .. } => shape_ids.clone(),
         Command::ShapesRemove { ids }
         | Command::ShapesSetStyle { ids, .. }
@@ -4091,6 +4498,8 @@ fn edit_targets(command: &Command) -> Vec<u64> {
         | Command::PathSimplify { ids, .. }
         | Command::PathReverse { ids }
         | Command::PathAddAnchorPoints { ids }
+        | Command::PathCleanUp { ids }
+        | Command::PathSplitIntoGrid { ids, .. }
         | Command::PathOutlineStroke { ids, .. }
         | Command::ShapesToPath { ids }
         | Command::ShapesMakeCompound { ids }
@@ -4102,6 +4511,8 @@ fn edit_targets(command: &Command) -> Vec<u64> {
         | Command::ShapesSetHidden { ids, .. }
         | Command::TextChangeCase { ids, .. }
         | Command::TextToOutlines { ids } => ids.clone(),
+        Command::TextReplaceAll(params) => params.ids.clone(),
+        Command::TextSmartPunctuation(params) => params.ids.clone(),
         Command::Production(c) => c.targets(),
         _ => Vec::new(),
     }
@@ -4157,10 +4568,11 @@ fn collect_vector_paths(
     layer_index: usize,
     out: &mut Vec<(NodeId, BezPath, usize, CutStyle, Option<String>)>,
 ) {
-    if let Some(path) = node.path_data() {
+    // A compound path is one shape, with its holes: the path its members make together.
+    if let Some(path) = node.stroke_path() {
         out.push((
             node.id,
-            path.to_bezpath(),
+            path,
             layer_index,
             style_from_node(node),
             node.name.clone(),
@@ -5055,6 +5467,84 @@ mod tests {
             reversed.doc.get_shape(3).unwrap().bounds(),
             Some(kurbo::Rect::new(20.0, 0.0, 30.0, 20.0))
         );
+    }
+
+    #[test]
+    fn pathfinder_keeps_the_hole_of_a_ring() {
+        use kurbo::Shape as _;
+        let commands = [
+            Command::ShapePathfinder {
+                ids: vec![1, 2],
+                operation: BooleanOperation::Difference,
+            },
+            Command::ShapePathfinder {
+                ids: vec![1, 2],
+                operation: BooleanOperation::Xor,
+            },
+            Command::ShapeBoolean {
+                a: 1,
+                b: 2,
+                operation: BooleanOperation::Difference,
+            },
+        ];
+        for command in commands {
+            let mut engine = Engine::default();
+            engine
+                .run(Command::ShapeAddPaths {
+                    shapes: vec![
+                        (rect_path(10.0, 10.0, 60.0, 60.0), CutStyle::Engrave),
+                        (rect_path(30.0, 30.0, 20.0, 20.0), CutStyle::Cut),
+                    ],
+                })
+                .unwrap();
+            // Hiding the only contour of an input says nothing about the result.
+            let hide = json!({"command": "shape.contour",
+                "params": {"id": 1, "contours": [0], "hidden": true}});
+            engine.run(serde_json::from_value(hide).unwrap()).unwrap();
+            let big = engine.doc.get_shape(1).unwrap();
+            assert_eq!(big.production.hidden_contours, [0]);
+            assert_eq!(
+                engine.run(command.clone()).unwrap(),
+                Effect::ShapesAdded { ids: vec![3] },
+                "{command:?}"
+            );
+            let ring = engine.doc.get_shape(3).unwrap().clone();
+            let filled = |x: f64, y: f64| ring.path.winding(kurbo::Point::new(x, y)) % 2 != 0;
+            assert!(filled(20.0, 20.0) && !filled(40.0, 40.0), "{command:?}");
+            assert_eq!(
+                super::document::style_of_shape(&engine.doc, 3),
+                CutStyle::Engrave
+            );
+            assert!(ring.production.hidden_contours.is_empty(), "{command:?}");
+            // Generators edit the ring in place, also right after the command.
+            engine
+                .run(Command::GenerateWavy(crate::generate::WavyArgs {
+                    ids: vec![3],
+                    amplitude_mm: 1.0,
+                    wavelength_mm: 5.0,
+                }))
+                .unwrap();
+            assert_ne!(engine.doc.get_shape(3).unwrap().path, ring.path);
+            assert!(engine.undo());
+            assert_eq!(engine.doc.get_shape(3), Some(&ring));
+            // The next edit keeps it one shape, and the next Pathfinder command sees the hole.
+            engine
+                .run(Command::ShapeAddRect {
+                    x: 35.0,
+                    y: 35.0,
+                    width: 10.0,
+                    height: 10.0,
+                })
+                .unwrap();
+            assert_eq!(engine.doc.shape_count(), 2);
+            engine
+                .run(Command::ShapePathfinder {
+                    ids: vec![3, 4],
+                    operation: BooleanOperation::Intersect,
+                })
+                .unwrap();
+            assert_eq!(engine.doc.shape_count(), 0, "{command:?}");
+        }
     }
 
     #[test]
@@ -7310,5 +7800,238 @@ mod tests {
             panic!()
         };
         assert_eq!(undone.nodes, before.nodes);
+    }
+
+    #[test]
+    fn path_average_and_join_fuses_endpoints_at_midpoint_and_clean_up_removes_strays() {
+        let mut engine = Engine::default();
+        let mut p1 = BezPath::new();
+        p1.move_to((0.0, 0.0));
+        p1.line_to((10.0, 0.0));
+        let mut p2 = BezPath::new();
+        p2.move_to((14.0, 4.0));
+        p2.line_to((20.0, 10.0));
+        let Effect::ShapeAdded { id: a } = engine
+            .run(Command::ShapeAddPath {
+                path: p1,
+                style: CutStyle::Cut,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let Effect::ShapeAdded { id: b } = engine
+            .run(Command::ShapeAddPath {
+                path: p2,
+                style: CutStyle::Cut,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let cmd: Command = serde_json::from_value(json!({
+            "command": "path.average-and-join",
+            "params": { "a": a, "b": b }
+        }))
+        .unwrap();
+        engine.run(cmd).unwrap();
+        assert!(engine.doc.get_shape(b).is_none());
+        let joined = AnchorPath::from_bezpath(&engine.doc.get_shape(a).unwrap().path);
+        assert_eq!(joined.subpaths.len(), 1);
+        assert_eq!(joined.subpaths[0].anchors.len(), 3);
+        // Midpoint of (10, 0) and (14, 4) is (12, 2).
+        assert!((joined.subpaths[0].anchors[1].p - kurbo::Point::new(12.0, 2.0)).hypot() < 1e-6);
+
+        // Average & Close one 3-node open contour.
+        engine
+            .run(Command::PathAverageAndJoin {
+                a,
+                a_contour: 0,
+                b: a,
+                b_contour: 0,
+                a_end: None,
+                b_end: None,
+            })
+            .unwrap();
+        let closed = AnchorPath::from_bezpath(&engine.doc.get_shape(a).unwrap().path);
+        assert!(closed.subpaths[0].closed);
+        assert_eq!(closed.subpaths[0].anchors.len(), 2);
+
+        assert!(engine.undo());
+        assert!(engine.undo());
+        assert!(engine.doc.get_shape(b).is_some());
+
+        // Clean Up removes stray move-only shapes and stray contours inside compound paths.
+        let mut stray = BezPath::new();
+        stray.move_to((50.0, 50.0));
+        let Effect::ShapeAdded { id: stray_id } = engine
+            .run(Command::ShapeAddPath {
+                path: stray,
+                style: CutStyle::Cut,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let mut mixed = BezPath::new();
+        mixed.move_to((1.0, 1.0));
+        mixed.line_to((5.0, 1.0));
+        mixed.move_to((9.0, 9.0));
+        let Effect::ShapeAdded { id: mixed_id } = engine
+            .run(Command::ShapeAddPath {
+                path: mixed,
+                style: CutStyle::Cut,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+
+        let clean: Command = serde_json::from_value(json!({
+            "command": "path.clean-up",
+            "params": {}
+        }))
+        .unwrap();
+        engine.run(clean).unwrap();
+        assert!(engine.doc.get_shape(stray_id).is_none());
+        let cleaned = &engine.doc.get_shape(mixed_id).unwrap().path;
+        assert_eq!(cleaned.elements().len(), 2);
+        // Second clean-up finds nothing left.
+        assert!(
+            engine
+                .run(Command::PathCleanUp { ids: Vec::new() })
+                .is_err()
+        );
+        assert!(engine.undo());
+        assert!(engine.doc.get_shape(stray_id).is_some());
+    }
+
+    #[test]
+    fn create_trim_marks_and_split_into_grid_work_and_undo() {
+        let mut engine = Engine::default();
+        let Effect::ShapeAdded { id } = engine
+            .run(Command::ShapeAddRect {
+                x: 20.0,
+                y: 30.0,
+                width: 40.0,
+                height: 20.0,
+            })
+            .unwrap()
+        else {
+            panic!();
+        };
+
+        let trim: Command = serde_json::from_value(serde_json::json!({
+            "command": "shapes.create-trim-marks",
+            "params": { "ids": [id], "length_mm": 5.0, "offset_mm": 2.0 }
+        }))
+        .unwrap();
+        let Effect::ShapeAdded { id: mark_id } = engine.run(trim).unwrap() else {
+            panic!();
+        };
+        let marks_bounds = kurbo::Shape::bounding_box(&engine.doc.get_shape(mark_id).unwrap().path);
+        assert!((marks_bounds.x0 - 13.0).abs() < 1e-6);
+        assert!((marks_bounds.x1 - 67.0).abs() < 1e-6);
+        assert!((marks_bounds.y0 - 23.0).abs() < 1e-6);
+        assert!((marks_bounds.y1 - 57.0).abs() < 1e-6);
+        assert!(engine.undo());
+        assert!(engine.doc.get_shape(mark_id).is_none());
+
+        let split: Command = serde_json::from_value(serde_json::json!({
+            "command": "path.split-into-grid",
+            "params": { "ids": [id], "rows": 2, "columns": 2, "row_gutter_mm": 2.0, "col_gutter_mm": 2.0 }
+        }))
+        .unwrap();
+        let Effect::ShapesAdded { ids: cells } = engine.run(split).unwrap() else {
+            panic!();
+        };
+        assert_eq!(cells.len(), 4);
+        assert!(engine.doc.get_shape(id).is_none());
+        let first_cell = kurbo::Shape::bounding_box(&engine.doc.get_shape(cells[0]).unwrap().path);
+        assert!((first_cell.width() - 19.0).abs() < 1e-6);
+        assert!((first_cell.height() - 9.0).abs() < 1e-6);
+        assert!(
+            engine
+                .run(Command::PathSplitIntoGrid {
+                    ids: vec![cells[0]],
+                    rows: 2,
+                    columns: 2,
+                    row_gutter_mm: 50.0,
+                    col_gutter_mm: 50.0,
+                })
+                .is_err()
+        );
+        assert!(engine.undo());
+        assert!(engine.doc.get_shape(id).is_some());
+        assert!(engine.doc.get_shape(cells[0]).is_none());
+    }
+
+    #[test]
+    fn a_shape_a_command_uses_up_is_gone_from_layers_and_operations() {
+        for command in [
+            Command::ShapesMakeCompound { ids: vec![1, 2] },
+            Command::ShapesErase {
+                ids: vec![2],
+                points: vec![[15.0, 15.0]],
+                size_mm: 60.0,
+                brush: cut_tools::BrushShape::Round,
+                mode: cut_tools::CutMode::Solid,
+            },
+        ] {
+            let name = format!("{command:?}");
+            let mut engine = Engine::default();
+            for (at, size) in [(0.0, 30.0), (10.0, 10.0)] {
+                engine
+                    .run(Command::ShapeAddRect {
+                        x: at,
+                        y: at,
+                        width: size,
+                        height: size,
+                    })
+                    .unwrap();
+            }
+            let before = engine.doc.clone();
+
+            engine.run(command).unwrap();
+            assert!(engine.doc.get_shape(2).is_none(), "{name}");
+            assert!(engine.doc.validate().is_ok(), "{name}: exports need this");
+
+            assert!(engine.undo());
+            assert_eq!(engine.doc.layers, before.layers, "{name}");
+            assert_eq!(engine.doc.operations, before.operations, "{name}");
+        }
+    }
+
+    #[test]
+    fn combine_and_uncombine_keep_shapes_in_their_group() {
+        let mut engine = Engine::default();
+        for x in [0.0, 5.0] {
+            engine
+                .run(Command::ShapeAddRect {
+                    x,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                })
+                .unwrap();
+        }
+        let group = document::DocumentCommand::GroupCreate {
+            ids: vec![1, 2],
+            groups: Vec::new(),
+            name: "pair".to_string(),
+        };
+        engine.run(Command::Document(group)).unwrap();
+        let groups = engine.doc.groups.clone();
+        let combine = ProductionCommand::Combine {
+            ids: vec![1, 2],
+            operation: stencilcraft_doc::CombineOp::Unite,
+        };
+        let Effect::ShapeAdded { id } = engine.run(Command::Production(combine)).unwrap() else {
+            panic!("combine adds one shape");
+        };
+        engine
+            .run(Command::Production(ProductionCommand::Uncombine { id }))
+            .unwrap();
+        assert_eq!(engine.doc.groups, groups);
     }
 }
