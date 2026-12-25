@@ -697,6 +697,12 @@ pub enum Command {
     /// Initials centred in one of the built-in frames (text and frame shapes).
     #[serde(rename = "text.monogram")]
     TextMonogram(text::TextMonogram),
+    /// Mail merge (`text/mail_merge.rs`; params and the placeholder rule in `docs/mcp.md` ›
+    /// Mail merge). The document is the template: each data row of `csv` gives one copy with
+    /// the `{column}` placeholders of its live text filled, laid out in a grid of `columns`
+    /// copies per row, `gap_mm` apart. One undo step.
+    #[serde(rename = "text.mail-merge")]
+    TextMailMerge(text::mail_merge::MailMerge),
     /// Document and canvas commands (groups, arrange, layers, pages, guides, snapping,
     /// measuring, selection, clipboard, repeat transforms, metadata): see `document.rs`.
     /// Untagged, so they keep the same `{"command", "params"}` shape as the rest.
@@ -878,6 +884,8 @@ pub enum Effect {
     Fonts {
         families: Vec<text::FontFamily>,
     },
+    /// `text.mail-merge`: the copies made, and what did not match.
+    MailMerged(text::mail_merge::MailMergeReport),
     Document(document::DocumentEffect),
     /// A production query's result: machines, mat layout, cut job or print sheets.
     Production(ProductionEffect),
@@ -1096,6 +1104,14 @@ impl Engine {
                 | Command::ShapeBoolean { .. }
                 | Command::ShapePathfinder { .. }
                 | Command::ShapeImportArtwork { .. }
+                | Command::ShapesDuplicate { .. }
+                | Command::ShapesReplicateSide { .. }
+                | Command::ShapesReplicateArray { .. }
+                | Command::ShapesReplicateFill { .. }
+                | Command::ShapesMirrorCopy { .. }
+                | Command::ShapesRotateCopies { .. }
+                | Command::GenerateObjectOnPath(_)
+                | Command::GenerateReplicate(_)
                 | Command::ShapesSetStyle { .. }
                 | Command::LayerSetVisible { .. }
                 | Command::LayerRemove { .. }
@@ -1147,6 +1163,7 @@ impl Engine {
                 | Command::TextToOutlines { .. }
                 | Command::TextUngroup { .. }
                 | Command::TextMonogram(_)
+                | Command::TextMailMerge(_)
                 | Command::Production(_)
         );
         let drawn = matches!(
@@ -1672,9 +1689,14 @@ impl Engine {
             }
             Command::ShapesReplicateSide { ids, side, gap_mm } => {
                 const C: &str = "shapes.replicate-side";
-                let (shapes, bounds) = self.replication_source(&ids, gap_mm, C)?;
+                let (source_ids, bounds) = self.replication_source(&ids, gap_mm, C)?;
                 let step = side_step(bounds, side, gap_mm);
-                self.add_replicas(&shapes, &[kurbo::Affine::translate(step)], C)
+                self.add_shape_replicas(
+                    &source_ids,
+                    &[kurbo::Affine::translate(step)],
+                    MAX_REPLICATED_SHAPES,
+                    C,
+                )
             }
             Command::ShapesReplicateArray {
                 ids,
@@ -1683,7 +1705,7 @@ impl Engine {
                 gap_mm,
             } => {
                 const C: &str = "shapes.replicate-array";
-                let (shapes, bounds) = self.replication_source(&ids, gap_mm, C)?;
+                let (source_ids, bounds) = self.replication_source(&ids, gap_mm, C)?;
                 validate_count(count, C)?;
                 let side = match axis {
                     DistributionAxis::Horizontal => Side::Right,
@@ -1693,17 +1715,18 @@ impl Engine {
                 let transforms = (1..count)
                     .map(|k| kurbo::Affine::translate(step * f64::from(k)))
                     .collect::<Vec<_>>();
-                self.add_replicas(&shapes, &transforms, C)
+                self.add_shape_replicas(&source_ids, &transforms, MAX_REPLICATED_SHAPES, C)
             }
             Command::ShapesReplicateFill { ids, gap_mm } => {
                 const C: &str = "shapes.replicate-fill";
-                let (shapes, bounds) = self.replication_source(&ids, gap_mm, C)?;
-                let transforms = fill_offsets(bounds, gap_mm, &self.doc.board, shapes.len(), C)?;
-                self.add_replicas(&shapes, &transforms, C)
+                let (source_ids, bounds) = self.replication_source(&ids, gap_mm, C)?;
+                let transforms =
+                    fill_offsets(bounds, gap_mm, &self.doc.board, source_ids.len(), C)?;
+                self.add_shape_replicas(&source_ids, &transforms, MAX_REPLICATED_SHAPES, C)
             }
             Command::ShapesMirrorCopy { ids, side, gap_mm } => {
                 const C: &str = "shapes.mirror-copy";
-                let (shapes, bounds) = self.replication_source(&ids, gap_mm, C)?;
+                let (source_ids, bounds) = self.replication_source(&ids, gap_mm, C)?;
                 let center = bounds.center().to_vec2();
                 let flip = match side {
                     Side::Left | Side::Right => kurbo::Affine::FLIP_X,
@@ -1712,7 +1735,7 @@ impl Engine {
                 let mirror = kurbo::Affine::translate(center + side_step(bounds, side, gap_mm))
                     * flip
                     * kurbo::Affine::translate(-center);
-                self.add_replicas(&shapes, &[mirror], C)
+                self.add_shape_replicas(&source_ids, &[mirror], MAX_REPLICATED_SHAPES, C)
             }
             Command::ShapesRotateCopies {
                 ids,
@@ -1720,7 +1743,7 @@ impl Engine {
                 half_turn,
             } => {
                 const C: &str = "shapes.rotate-copies";
-                let (shapes, bounds) = self.replication_source(&ids, 0.0, C)?;
+                let (source_ids, bounds) = self.replication_source(&ids, 0.0, C)?;
                 validate_count(count, C)?;
                 let center = bounds.center().to_vec2();
                 let transforms = (1..count)
@@ -1736,7 +1759,7 @@ impl Engine {
                             * kurbo::Affine::translate(-center)
                     })
                     .collect::<Vec<_>>();
-                self.add_replicas(&shapes, &transforms, C)
+                self.add_shape_replicas(&source_ids, &transforms, MAX_REPLICATED_SHAPES, C)
             }
             Command::ShapesOffset {
                 ids,
@@ -2328,7 +2351,8 @@ impl Engine {
             | Command::TextToOutlines { .. }
             | Command::TextUngroup { .. }
             | Command::TextFonts { .. }
-            | Command::TextMonogram(_)) => text::run(self, command),
+            | Command::TextMonogram(_)
+            | Command::TextMailMerge(_)) => text::run(self, command),
             Command::Document(_) => Err(EngineError::Internal(
                 "document commands run through document::run".to_string(),
             )),
@@ -3509,36 +3533,246 @@ impl Engine {
                 "{NAME}: dx_mm and dy_mm must be finite and within ±100000"
             )));
         }
-        let shapes = self.selected_shapes(ids, NAME)?;
-        if dx_mm == 0.0 && dy_mm == 0.0 {
-            let new_ids = self.vector_add_paths(shapes, NAME)?;
-            return Ok(Effect::ShapesAdded { ids: new_ids });
-        }
-        self.add_replicas(&shapes, &[kurbo::Affine::translate((dx_mm, dy_mm))], NAME)
+        let source_ids = self.selected_shape_ids(ids, NAME)?;
+        let shift = if dx_mm == 0.0 && dy_mm == 0.0 {
+            kurbo::Affine::IDENTITY
+        } else {
+            kurbo::Affine::translate((dx_mm, dy_mm))
+        };
+        self.add_shape_replicas(&source_ids, &[shift], MAX_REPLICATED_SHAPES, NAME)
     }
 
-    /// The selection for a replicate command, with its combined bounds.
+    /// The selection for a replicate command (back-to-front shape ids), with its combined bounds.
     fn replication_source(
         &self,
         ids: &[u64],
         gap_mm: f64,
         command: &str,
-    ) -> Result<(Vec<(BezPath, CutStyle)>, kurbo::Rect), EngineError> {
+    ) -> Result<(Vec<u64>, kurbo::Rect), EngineError> {
         if !(gap_mm.is_finite() && gap_mm >= 0.0) {
             return Err(EngineError::Invalid(format!(
                 "{command}: gap {gap_mm} mm is not a finite non-negative distance"
             )));
         }
-        let shapes = self.selected_shapes(ids, command)?;
-        let bounds = shapes
+        let source_ids = self.selected_shape_ids(ids, command)?;
+        let bounds = source_ids
             .iter()
-            .filter_map(|(path, _)| stencilcraft_geom::bounds_of_shape(path))
+            .filter_map(|id| self.doc.get_shape(*id))
+            .filter_map(|shape| stencilcraft_geom::bounds_of_shape(&shape.path))
             .reduce(|a, b| a.union(b))
             .ok_or_else(|| EngineError::Invalid(format!("{command}: selection has no bounds")))?;
-        Ok((shapes, bounds))
+        Ok((source_ids, bounds))
     }
 
-    /// Adds every source shape under every transform as one edit, in transform order.
+    /// Clones every source shape under every transform as one atomic edit, preserving
+    /// production metadata, live text, source layer, and unlocked operation memberships.
+    /// Attached pairs copied together receive a fresh attach group per replica; a single
+    /// member copied out of an attach group is detached from the original.
+    pub(crate) fn add_shape_replicas(
+        &mut self,
+        source_ids: &[u64],
+        transforms: &[kurbo::Affine],
+        max_copies: usize,
+        command: &str,
+    ) -> Result<Effect, EngineError> {
+        let total = source_ids.len().saturating_mul(transforms.len());
+        if total > max_copies {
+            return Err(EngineError::Invalid(format!(
+                "{command}: would add {total} shapes, more than the {max_copies} limit"
+            )));
+        }
+        if total == 0 {
+            return Ok(Effect::ShapesAdded { ids: Vec::new() });
+        }
+        let next_after = self
+            .doc
+            .next_shape_id
+            .checked_add(total as u64)
+            .ok_or_else(|| EngineError::Internal("shape ids exhausted".to_string()))?;
+
+        struct SourceCopy {
+            shape: stencilcraft_doc::Shape,
+            layer: Option<usize>,
+            op_ids: Vec<u64>,
+        }
+
+        let mut sources = Vec::with_capacity(source_ids.len());
+        let mut attach_counts: BTreeMap<u64, usize> = BTreeMap::new();
+        for &id in source_ids {
+            let mut shape = self
+                .doc
+                .get_shape(id)
+                .ok_or_else(|| EngineError::Invalid(format!("{command}: no shape has id {id}")))?
+                .clone();
+            // Normalize once per source. If a font is unavailable, keep the
+            // stored spec and outlines so copying still works offline.
+            if shape.text.is_some()
+                && let Ok(spec) = text::current_spec(self, id, command)
+            {
+                shape.text = Some(Box::new(spec));
+            }
+            if let Some(attach) = shape.production.attach {
+                *attach_counts.entry(attach).or_insert(0) += 1;
+            }
+            let layer = self.doc.layer_of_shape(id);
+            let op_ids = self
+                .doc
+                .operations
+                .iter()
+                .filter(|op| op.members.contains(&id))
+                .map(|op| op.id)
+                .collect();
+            sources.push(SourceCopy {
+                shape,
+                layer,
+                op_ids,
+            });
+        }
+
+        // Precompute and validate all transformed geometry before mutating the document.
+        let mut transformed_paths = Vec::with_capacity(total);
+        for &transform in transforms {
+            for source in &sources {
+                let path = transform_path(&source.shape.path, transform);
+                // VectorCraft stores points; the copy must stay finite in both units.
+                let finite = transform_path(&path, kurbo::Affine::scale(POINTS_PER_MM))
+                    .elements()
+                    .iter()
+                    .chain(path.elements())
+                    .all(path_element_is_finite);
+                if !finite {
+                    return Err(EngineError::Invalid(format!(
+                        "{command}: a copy lands outside the finite coordinate range"
+                    )));
+                }
+                transformed_paths.push(path);
+            }
+        }
+
+        // Allocate fresh attach group ids for attached pairs/groups replicated together.
+        let mut free_attach_ids = production::free_attach_ids(&self.doc);
+        let shared_attaches: Vec<u64> = attach_counts
+            .iter()
+            .filter_map(|(&group, &count)| (count >= 2).then_some(group))
+            .collect();
+        let mut replica_attaches: Vec<BTreeMap<u64, u64>> = Vec::with_capacity(transforms.len());
+        for _ in transforms {
+            let mut remap = BTreeMap::new();
+            for &group in &shared_attaches {
+                let next_attach = free_attach_ids
+                    .next()
+                    .ok_or_else(|| EngineError::Internal("attach group ids exhausted".into()))?;
+                remap.insert(group, next_attach);
+            }
+            replica_attaches.push(remap);
+        }
+
+        // Resolve destination operations: unlocked source operations keep their copies;
+        // locked source operations route copies to an unlocked fallback (never mutating
+        // a locked operation, matching `clipboard.paste`).
+        let source_op_ids: BTreeSet<u64> = sources
+            .iter()
+            .flat_map(|s| s.op_ids.iter().copied())
+            .collect();
+        let referenced_ops: Vec<stencilcraft_doc::Operation> = self
+            .doc
+            .operations
+            .iter()
+            .filter(|op| source_op_ids.contains(&op.id))
+            .cloned()
+            .collect();
+        let mut taken: BTreeSet<u64> = referenced_ops
+            .iter()
+            .filter(|op| !op.locked)
+            .map(|op| op.id)
+            .collect();
+        let mut op_map: BTreeMap<u64, u64> = BTreeMap::new();
+        for op in &referenced_ops {
+            if !op.locked {
+                op_map.insert(op.id, op.id);
+            } else {
+                let target = document::fallback_operation_for_paste(&mut self.doc, op, &taken);
+                taken.insert(target);
+                op_map.insert(op.id, target);
+            }
+        }
+
+        // Resolve destination layers (source layer if writable, else top writable layer).
+        let fallback_layer = self
+            .doc
+            .layers
+            .iter()
+            .rposition(|layer| layer.visible && layer.takes_new_shapes())
+            .or_else(|| {
+                self.doc
+                    .layers
+                    .iter()
+                    .rposition(|layer| layer.takes_new_shapes())
+            });
+        let needs_new_layer = sources.iter().any(|s| {
+            !s.layer
+                .and_then(|idx| self.doc.layers.get(idx))
+                .is_some_and(|layer| layer.takes_new_shapes())
+                && fallback_layer.is_none()
+        });
+        let fallback_layer = if needs_new_layer {
+            let idx = self.doc.layers.len();
+            self.doc
+                .layers
+                .push(stencilcraft_doc::Layer::new("Layer".to_string()));
+            idx
+        } else {
+            fallback_layer.unwrap_or(0)
+        };
+
+        let mut next_id = self.doc.next_shape_id;
+        let mut new_ids = Vec::with_capacity(total);
+        let mut paths = transformed_paths.into_iter();
+        for (attach_remap, &transform) in replica_attaches.iter().zip(transforms) {
+            for source in &sources {
+                let path = paths
+                    .next()
+                    .ok_or_else(|| EngineError::Internal(format!("{command}: missing path")))?;
+                let id = next_id;
+                next_id += 1;
+                let mut copy = source.shape.clone();
+                copy.id = id;
+                copy.path = path;
+                if let Some(spec) = copy.text.as_deref_mut() {
+                    text::transform_spec(spec, transform);
+                }
+                copy.locked = false;
+                copy.production.attach = source
+                    .shape
+                    .production
+                    .attach
+                    .and_then(|group| attach_remap.get(&group).copied());
+                let target_layer = source
+                    .layer
+                    .filter(|&idx| {
+                        self.doc
+                            .layers
+                            .get(idx)
+                            .is_some_and(|layer| layer.takes_new_shapes())
+                    })
+                    .unwrap_or(fallback_layer);
+                self.doc.shapes.push(copy);
+                if let Some(layer) = self.doc.layers.get_mut(target_layer) {
+                    layer.members.push(id);
+                }
+                for src_op_id in &source.op_ids {
+                    if let Some(&target_op_id) = op_map.get(src_op_id) {
+                        document::op_add_members(&mut self.doc, target_op_id, &[id]);
+                    }
+                }
+                new_ids.push(id);
+            }
+        }
+        self.doc.next_shape_id = next_after;
+        Ok(Effect::ShapesAdded { ids: new_ids })
+    }
+
+    /// Adds derived `(path, style)` outlines under every transform (used by `shapes.offset`).
     fn add_replicas(
         &mut self,
         shapes: &[(BezPath, CutStyle)],
@@ -3573,12 +3807,8 @@ impl Engine {
         Ok(Effect::ShapesAdded { ids })
     }
 
-    /// Unique, existing shapes from back to front.
-    fn selected_shapes(
-        &self,
-        ids: &[u64],
-        command: &str,
-    ) -> Result<Vec<(BezPath, CutStyle)>, EngineError> {
+    /// Unique, existing shape ids from back to front.
+    fn selected_shape_ids(&self, ids: &[u64], command: &str) -> Result<Vec<u64>, EngineError> {
         if ids.is_empty()
             || std::collections::BTreeSet::from_iter(ids.iter().copied()).len() != ids.len()
         {
@@ -3586,17 +3816,8 @@ impl Engine {
                 "{command}: expected one or more unique shape ids"
             )));
         }
-        let shapes = document::back_to_front(&self.doc, ids.iter().copied())
-            .into_iter()
-            .filter_map(|id| self.doc.get_shape(id))
-            .map(|shape| {
-                (
-                    shape.path.clone(),
-                    document::style_of_shape(&self.doc, shape.id),
-                )
-            })
-            .collect::<Vec<_>>();
-        if shapes.len() != ids.len() {
+        let ordered = document::back_to_front(&self.doc, ids.iter().copied());
+        if ordered.len() != ids.len() {
             let missing = ids
                 .iter()
                 .find(|id| self.doc.get_shape(**id).is_none())
@@ -3606,7 +3827,26 @@ impl Engine {
                 "{command}: no shape has id {missing}"
             )));
         }
-        Ok(shapes)
+        Ok(ordered)
+    }
+
+    /// Unique, existing shapes from back to front.
+    fn selected_shapes(
+        &self,
+        ids: &[u64],
+        command: &str,
+    ) -> Result<Vec<(BezPath, CutStyle)>, EngineError> {
+        let ordered = self.selected_shape_ids(ids, command)?;
+        Ok(ordered
+            .into_iter()
+            .filter_map(|id| self.doc.get_shape(id))
+            .map(|shape| {
+                (
+                    shape.path.clone(),
+                    document::style_of_shape(&self.doc, shape.id),
+                )
+            })
+            .collect())
     }
 
     fn remove_shapes(&mut self, ids: &[u64], command: &str) -> Result<Effect, EngineError> {
@@ -5030,6 +5270,237 @@ mod tests {
         assert_eq!(engine.doc.shape_count(), 2);
         assert!(engine.redo());
         assert_eq!(engine.doc.shape_count(), 4);
+    }
+
+    #[test]
+    fn duplicate_and_replicate_preserve_production_live_text_layer_and_operations() {
+        let mut engine = Engine::default();
+        // Put a score shape on a second layer with rich production metadata.
+        engine
+            .run(Command::LayerAdd {
+                name: "Score Layer".to_string(),
+                operation: Some(stencilcraft_doc::OperationKind::Cut),
+            })
+            .unwrap();
+        let Effect::ShapeAdded { id: score_id } = engine
+            .run(Command::ShapeAddRect {
+                x: 5.0,
+                y: 5.0,
+                width: 20.0,
+                height: 10.0,
+            })
+            .unwrap()
+        else {
+            panic!("expected shape");
+        };
+        engine
+            .run(
+                serde_json::from_value(json!({
+                    "command": "shapes.set-production",
+                    "params": {
+                        "ids": [score_id],
+                        "operation": "score",
+                        "fill_color": "#112233",
+                        "line_color": "#445566",
+                        "material": "Cardstock"
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        engine
+            .run(
+                serde_json::from_value(json!({
+                    "command": "shapes.set-stroke-width",
+                    "params": {"ids": [score_id], "width_mm": 0.75}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        // Add live text on the same layer.
+        let Effect::ShapeAdded { id: text_id } = engine
+            .run(
+                serde_json::from_value(json!({
+                    "command": "text.add",
+                    "params": {
+                        "text": "HELLO",
+                        "font": {"family": "StencilCraft Single Line"},
+                        "size": 18.0,
+                        "x": 5.0,
+                        "y": 30.0
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+        else {
+            panic!("expected live text");
+        };
+        engine
+            .run(
+                serde_json::from_value(json!({
+                    "command": "shapes.attach",
+                    "params": {"ids": [score_id, text_id]}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let orig_attach = engine.doc.get_shape(score_id).unwrap().production.attach;
+        assert!(orig_attach.is_some());
+        let orig_layer = engine.doc.layer_of_shape(score_id);
+
+        // Duplicate both together with offset: preserves metadata, live text, layer, Score op
+        // (without adding a stray Cut op), and allocates an independent attach group.
+        let Effect::ShapesAdded { ids: dup_ids } = engine
+            .run(Command::ShapesDuplicate {
+                ids: vec![score_id, text_id],
+                dx_mm: 30.0,
+                dy_mm: 10.0,
+            })
+            .unwrap()
+        else {
+            panic!("expected duplicate ids");
+        };
+        assert_eq!(dup_ids.len(), 2);
+        let (dup_score, dup_text) = (dup_ids[0], dup_ids[1]);
+        let copied = engine.doc.get_shape(dup_score).unwrap();
+        assert_eq!(copied.production.fill_color.as_deref(), Some("#112233"));
+        assert_eq!(copied.production.line_color.as_deref(), Some("#445566"));
+        assert_eq!(copied.production.material.as_deref(), Some("Cardstock"));
+        assert_eq!(copied.production.stroke_width_mm, Some(0.75));
+        assert_eq!(engine.doc.layer_of_shape(dup_score), orig_layer);
+        let score_ops: Vec<stencilcraft_doc::OperationKind> = engine
+            .doc
+            .operations
+            .iter()
+            .filter(|op| op.members.contains(&dup_score))
+            .map(|op| op.kind)
+            .collect();
+        assert_eq!(score_ops, vec![stencilcraft_doc::OperationKind::Score]);
+
+        let dup_attach_a = engine.doc.get_shape(dup_score).unwrap().production.attach;
+        let dup_attach_b = engine.doc.get_shape(dup_text).unwrap().production.attach;
+        assert!(dup_attach_a.is_some());
+        assert_eq!(dup_attach_a, dup_attach_b);
+        assert_ne!(dup_attach_a, orig_attach);
+
+        // Duplicated live text stays editable via `text.edit`.
+        let copy_spec = engine
+            .doc
+            .get_shape(dup_text)
+            .unwrap()
+            .text
+            .as_deref()
+            .unwrap();
+        let source_spec = engine
+            .doc
+            .get_shape(text_id)
+            .unwrap()
+            .text
+            .as_deref()
+            .unwrap();
+        assert_eq!(
+            (copy_spec.x, copy_spec.y),
+            (source_spec.x + 30.0, source_spec.y + 10.0)
+        );
+        engine
+            .run(
+                serde_json::from_value(json!({
+                    "command": "text.edit",
+                    "params": {"id": dup_text, "text": "WORLD"}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            engine
+                .doc
+                .get_shape(dup_text)
+                .unwrap()
+                .text
+                .as_deref()
+                .map(|t| t.text.as_str()),
+            Some("WORLD")
+        );
+
+        // Duplicating a single shape from an attached pair detaches the copy from the original.
+        let Effect::ShapesAdded { ids: solo_ids } = engine
+            .run(Command::ShapesReplicateSide {
+                ids: vec![score_id],
+                side: Side::Right,
+                gap_mm: 5.0,
+            })
+            .unwrap()
+        else {
+            panic!("expected replicate side");
+        };
+        let solo = engine.doc.get_shape(solo_ids[0]).unwrap();
+        assert_eq!(solo.production.attach, None);
+        assert_eq!(solo.production.fill_color.as_deref(), Some("#112233"));
+
+        // Reattaching the second original must not claim the copies' group.
+        engine
+            .run(
+                serde_json::from_value(json!({
+                    "command": "shapes.attach", "params": {"ids": [text_id, solo_ids[0]]}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_ne!(
+            engine.doc.get_shape(text_id).unwrap().production.attach,
+            dup_attach_a
+        );
+
+        // Duplicating a shape in a locked operation must never mutate the locked operation.
+        let score_op_id = engine
+            .doc
+            .operations
+            .iter()
+            .find(|op| op.members.contains(&score_id))
+            .unwrap()
+            .id;
+        engine
+            .doc
+            .operations
+            .iter_mut()
+            .find(|op| op.id == score_op_id)
+            .unwrap()
+            .locked = true;
+        let before_members = engine
+            .doc
+            .operations
+            .iter()
+            .find(|op| op.id == score_op_id)
+            .unwrap()
+            .members
+            .clone();
+        let Effect::ShapesAdded { ids: unlocked_dup } = engine
+            .run(Command::ShapesDuplicate {
+                ids: vec![score_id],
+                dx_mm: 5.0,
+                dy_mm: 5.0,
+            })
+            .unwrap()
+        else {
+            panic!("expected unlocked dup");
+        };
+        let locked_op = engine
+            .doc
+            .operations
+            .iter()
+            .find(|op| op.id == score_op_id)
+            .unwrap();
+        assert_eq!(locked_op.members, before_members);
+        let fallback_op = engine
+            .doc
+            .operations
+            .iter()
+            .find(|op| op.members.contains(&unlocked_dup[0]))
+            .expect("copy routed to unlocked fallback operation");
+        assert!(!fallback_op.locked);
+        assert_eq!(fallback_op.kind, stencilcraft_doc::OperationKind::Score);
     }
 
     #[test]

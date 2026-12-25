@@ -135,6 +135,19 @@ Completed items should be marked here only when behavior is usable end-to-end.
   import` and `import.file`. A filled and edged area is cut once, and what the reader leaves
   out is reported. Not confirmed with the requester's own plot files. Unit test added;
   hosted validation pending.
+- 2026-12-22 — Mail merge (#339): the document is a template whose live text holds
+  `{column}` placeholders, and `text.mail-merge` makes one filled copy per CSV data row in a
+  grid, as one undo step, reporting placeholders with no column and columns nothing uses.
+  CSV is read by craft-libs' `craft-csv`; rows, columns, field length and shapes are capped.
+  Reachable from File › Mail Merge…, `stencilcraft-cli mail-merge` and the `text_mail_merge`
+  MCP tool. Not yet: a preview dialog, a page per row, barcode placeholders. Measured by
+  unit tests and a CLI end-to-end test; the desktop window was not run.
+- 2026-12-22 — Page Setup keeps named media sizes (#340): My sizes saves the page's size
+  under a name, lists it in Media Size after the built-in sizes, renames and deletes it, and
+  imports and exports the list as a JSON file. Saved sizes live in the preferences, not the
+  document; a size is applied through `document.set-board`. Imports are capped in file size
+  and count and skip entries that are not a named size within the page limits. Measured by
+  unit tests and a headless panel test; the desktop window was not run.
 - 2026-12-22 — Tiled export no longer leaves geometry out silently (#334): tiling covers
   the page, so shapes that extend past it are on no sheet, and the desktop status line,
   `run --tile-sheet`, `tile-preview`, `tile.run` and `tile.preview` now warn with the number

@@ -774,6 +774,12 @@ fn engine_tool_schema(command: &str) -> (serde_json::Value, serde_json::Value) {
                    "padding_mm": number}),
             json!(["initials", "font", "x", "y"]),
         ),
+        "text.mail-merge" => (
+            json!({"csv": {"type": "string", "description": "CSV text: a header row, then one row per copy"},
+                   "columns": {"type": "integer", "minimum": 1, "maximum": 1000},
+                   "gap_mm": number}),
+            json!(["csv"]),
+        ),
         "group.create" => (
             json!({"ids": ids, "groups": ids, "name": string}),
             json!([]),
@@ -1297,6 +1303,11 @@ const ENGINE_TOOLS: &[(&str, &str, &str)] = &[
         "text_monogram",
         "text.monogram",
         "Add a monogram: 1-4 initials centred on x, y with a frame. Args: initials, font, size? (pt, default 72), x, y, frame? (none, circle, square, diamond, scallop; default circle), padding_mm? (default 3).",
+    ),
+    (
+        "text_mail_merge",
+        "text.mail-merge",
+        "Mail merge: use the document as a template and make one filled copy per CSV data row, in a grid. A placeholder is {column name} in live text (matched to the header row without regard to case or surrounding spaces; {{ and }} are literal braces). Args: csv (the CSV text, header row first; at most 1000 data rows, 100 columns, 2000 bytes a field), columns? (copies per grid row; default as many as fit across the board), gap_mm? (default 5). Returns MailMerged {rows, columns, ids, unmatched_placeholders, unused_columns}.",
     ),
     (
         "group_create",

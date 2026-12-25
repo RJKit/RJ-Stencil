@@ -83,6 +83,7 @@ mod home;
 mod i18n;
 mod launch_profile;
 mod measure_tool;
+mod media_presets;
 mod nightly_session;
 mod objects;
 mod operation_actions;
@@ -108,6 +109,7 @@ mod menus;
 mod library_panel;
 mod machine_catalog;
 mod machine_menu;
+mod mail_merge;
 mod misc_panels;
 mod new_doc;
 mod object_menu;
@@ -169,6 +171,8 @@ pub struct UserPrefs {
     pub starter_mode: bool,
     /// Send › My materials: saved cut settings.
     pub custom_materials: Vec<send_modes::CustomMaterial>,
+    /// Page Setup › My sizes: media sizes saved under a name.
+    pub media_presets: Vec<media_presets::MediaPreset>,
     /// The cutter model and material last used, restored at start (Silhouette remembers
     /// them).
     pub machine_model: Option<String>,
@@ -355,6 +359,7 @@ impl Default for UserPrefs {
             mat_preview: true,
             starter_mode: false,
             custom_materials: Vec::new(),
+            media_presets: Vec::new(),
             machine_model: None,
             media_id: None,
             mat_id: None,
@@ -1196,6 +1201,8 @@ pub enum TopMenuAction {
     ToggleGcodePreview,
     /// File › Import › DXF/CDR/CMX/PLT/PDF/AI-EPS.
     ImportVector(file_menu::ImportKind),
+    /// File › Mail Merge…: fill the document from a CSV file.
+    MailMerge,
     /// File › Export › PDF/PNG/JPEG.
     Export(file_menu::ExportKind),
     SaveSelectionAs,
@@ -2040,6 +2047,8 @@ pub struct StencilApp {
     pub canvas_hover_only: bool,
     /// The file and folder dialogs; a test or a headless run scripts the answers.
     pub picker: pickers::Picker,
+    /// Page Setup › My sizes: the name field and the saved size picked.
+    pub media_presets: media_presets::MediaPresetUi,
     pub status: String,
     pub open_path: Option<String>,
     startup_raster: bool,
@@ -2760,6 +2769,7 @@ impl StencilApp {
             group_name_draft: None,
             canvas_hover_only: false,
             picker: pickers::Picker::from_env(),
+            media_presets: media_presets::MediaPresetUi::default(),
             status,
             open_path: open_path.clone(),
             startup_raster,
@@ -3515,6 +3525,7 @@ impl StencilApp {
         self.prefs.recent_fonts = old.recent_fonts;
         self.prefs.recent_new = old.recent_new;
         self.prefs.saved_new = old.saved_new;
+        self.prefs.media_presets = old.media_presets;
         self.prefs.graphic_styles = old.graphic_styles;
         self.prefs.actions = old.actions;
         self.prefs.spelling_words = old.spelling_words;
@@ -6340,6 +6351,7 @@ impl StencilApp {
             TopMenuAction::OpenEffect(menu) => self.open_effect(menu),
             TopMenuAction::SendToLayer(index) => self.send_to_layer(index),
             TopMenuAction::ImportVector(kind) => self.import_vector_dialog(kind),
+            TopMenuAction::MailMerge => self.mail_merge_dialog(),
             TopMenuAction::Export(kind) => self.export_dialog(kind),
             TopMenuAction::SaveSelectionAs => self.save_selection_dialog(),
             TopMenuAction::ExportSelection => self.export_selection_dialog(),
@@ -6919,7 +6931,7 @@ impl StencilApp {
                 label,
                 value,
                 -10000.0..=10000.0,
-                "mm",
+                "{n} mm",
                 &self.locale_numbers,
             );
         }
@@ -6929,7 +6941,7 @@ impl StencilApp {
             if qr { "Side" } else { "Width" },
             &mut draft.width,
             0.1..=10000.0,
-            "mm",
+            "{n} mm",
             &self.locale_numbers,
         );
         if !qr {
@@ -6939,7 +6951,7 @@ impl StencilApp {
                 "Height",
                 &mut draft.height,
                 0.1..=10000.0,
-                "mm",
+                "{n} mm",
                 &self.locale_numbers,
             );
         }
@@ -16208,6 +16220,108 @@ profiles = [
         assert_eq!(app.kerf_draft, None);
         assert_eq!(app.kerf_draft_source, None);
         assert!((app.engine.doc.kerf.width_mm - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn barcode_controls_respects_display_length_unit() {
+        use eframe::egui::accesskit::Role;
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT as _, Queryable as _},
+        };
+        use stencilcraft_engine::barcode::Symbology;
+        use stencilcraft_ui_egui::LengthUnit;
+
+        struct ResetUnit(LengthUnit);
+        impl Drop for ResetUnit {
+            fn drop(&mut self) {
+                stencilcraft_ui_egui::set_length_unit(self.0);
+            }
+        }
+        let _reset = ResetUnit(stencilcraft_ui_egui::length_unit());
+        stencilcraft_ui_egui::set_length_unit(LengthUnit::Inches);
+
+        let mut app = StencilApp::new(None);
+        app.barcode.symbology = Symbology::Qr;
+        app.barcode.x = 25.4;
+        app.barcode.y = 50.8;
+        app.barcode.width = 25.4;
+        app.barcode.height = 12.7;
+
+        let mut h = Harness::builder()
+            .with_size([400.0, 600.0])
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx).expect("install runtime");
+            })
+            .build_ui_state(
+                |ui, app: &mut StencilApp| {
+                    app.barcode_controls(ui);
+                },
+                app,
+            );
+        h.run();
+
+        let x = h.get_by_role_and_label(Role::SpinButton, "X");
+        let y = h.get_by_role_and_label(Role::SpinButton, "Y");
+        let side = h.get_by_role_and_label(Role::SpinButton, "Side");
+        assert!(
+            x.accesskit_node()
+                .numeric_value()
+                .is_some_and(|v| (v - 1.0).abs() < 1e-6),
+            "X should show 1.0 in for 25.4 mm, got {:?}",
+            x.accesskit_node().numeric_value()
+        );
+        assert!(
+            y.accesskit_node()
+                .numeric_value()
+                .is_some_and(|v| (v - 2.0).abs() < 1e-6),
+            "Y should show 2.0 in for 50.8 mm, got {:?}",
+            y.accesskit_node().numeric_value()
+        );
+        assert!(
+            side.accesskit_node()
+                .numeric_value()
+                .is_some_and(|v| (v - 1.0).abs() < 1e-6),
+            "Side should show 1.0 in for 25.4 mm, got {:?}",
+            side.accesskit_node().numeric_value()
+        );
+
+        side.set_value_accesskit(2.0);
+        h.run_steps(5);
+        assert!(
+            (h.state().barcode.width - 50.8).abs() < 1e-6,
+            "Setting Side to 2.0 in should store 50.8 mm, got {}",
+            h.state().barcode.width
+        );
+
+        h.state_mut().barcode.symbology = Symbology::Code128;
+        h.run();
+        let width = h.get_by_role_and_label(Role::SpinButton, "Width");
+        let height = h.get_by_role_and_label(Role::SpinButton, "Height");
+        assert!(
+            width
+                .accesskit_node()
+                .numeric_value()
+                .is_some_and(|v| (v - 2.0).abs() < 1e-6),
+            "Width should show 2.0 in for 50.8 mm, got {:?}",
+            width.accesskit_node().numeric_value()
+        );
+        assert!(
+            height
+                .accesskit_node()
+                .numeric_value()
+                .is_some_and(|v| (v - 0.5).abs() < 1e-6),
+            "Height should show 0.5 in for 12.7 mm, got {:?}",
+            height.accesskit_node().numeric_value()
+        );
+
+        height.set_value_accesskit(1.5);
+        h.run_steps(5);
+        assert!(
+            (h.state().barcode.height - 38.1).abs() < 1e-6,
+            "Setting Height to 1.5 in should store 38.1 mm, got {}",
+            h.state().barcode.height
+        );
     }
 }
 

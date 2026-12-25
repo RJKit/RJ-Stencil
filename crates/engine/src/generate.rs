@@ -798,34 +798,8 @@ impl Engine {
                 "{name}: more than {MAX_COPIES} copies"
             )));
         }
-        // Copies inherit the source shapes' operation memberships.
-        let memberships: Vec<Vec<u64>> = objects
-            .iter()
-            .map(|(id, _, _)| {
-                self.doc
-                    .operations
-                    .iter()
-                    .filter(|o| o.members.contains(id))
-                    .map(|o| o.id)
-                    .collect()
-            })
-            .collect();
-        let mut out = Vec::new();
-        for t in placements {
-            for (_, path, style) in objects.iter() {
-                out.push((*t * path.clone(), *style, None));
-            }
-        }
-        let ids = self.add_tagged(out, name)?;
-        let Effect::ShapesAdded { ids } = ids else {
-            return Err(EngineError::Internal(format!("{name}: unexpected effect")));
-        };
-        for (id, ops) in ids.iter().zip(memberships) {
-            for op_id in ops {
-                crate::document::op_add_members(&mut self.doc, op_id, &[*id]);
-            }
-        }
-        Ok(Effect::ShapesAdded { ids })
+        let ids: Vec<u64> = objects.iter().map(|(id, _, _)| *id).collect();
+        self.add_shape_replicas(&ids, placements, MAX_COPIES, name)
     }
 
     /// Replaces each shape's path with `edit(path)`, keeping ids, style and tool.

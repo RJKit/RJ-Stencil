@@ -437,6 +437,57 @@ fn object_on_path_and_advanced_replicate() {
     let _ = e.doc.get_shape(dot).unwrap().path.bounding_box();
 }
 
+#[test]
+fn advanced_replicate_and_object_on_path_keep_operations_and_production_on_every_copy() {
+    let mut e = Engine::default();
+    let score = square(&mut e, 0.0, 4.0);
+    let ring = added(
+        &mut e,
+        r#"{"command":"shape.add-ellipse","params":{"x":50,"y":50,"width":40,"height":40}}"#,
+    )[0];
+    e.run(cmd(&format!(
+        r##"{{"command":"shapes.set-production","params":{{"ids":[{score}],"operation":"score","fill_color":"#2288aa","line_color":"#112233"}}}}"##
+    )))
+    .unwrap();
+
+    for command in [
+        format!(
+            r#"{{"command":"generate.replicate","params":{{"ids":[{score}],"direction":"right","count":3,"gap_mm":2}}}}"#
+        ),
+        format!(
+            r#"{{"command":"generate.object-on-path","params":{{"ids":[{score}],"path_id":{ring},"count":4}}}}"#
+        ),
+    ] {
+        let ids = added(&mut e, &command);
+        assert!(ids.len() >= 3, "{command}: {ids:?}");
+        for id in ids {
+            let shape = e.doc.get_shape(id).unwrap();
+            assert_eq!(
+                shape.production.fill_color.as_deref(),
+                Some("#2288aa"),
+                "{command}"
+            );
+            assert_eq!(
+                shape.production.line_color.as_deref(),
+                Some("#112233"),
+                "{command}"
+            );
+            let ops: Vec<_> = e
+                .doc
+                .operations
+                .iter()
+                .filter(|op| op.members.contains(&id))
+                .map(|op| op.kind)
+                .collect();
+            assert_eq!(
+                ops,
+                vec![stencilcraft_doc::OperationKind::Score],
+                "{command}: copy {id} lost or gained operations"
+            );
+        }
+    }
+}
+
 /// The page is y down: an Arc warp arches up like a rainbow (its top is highest in the middle)
 /// and a heart's point is at its bottom.
 #[test]
