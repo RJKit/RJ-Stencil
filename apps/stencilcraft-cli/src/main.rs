@@ -83,10 +83,12 @@ fn main() -> Result<(), String> {
     }
 }
 
-/// `mcp [--control PORT [--control-token TOKEN | --control-token-file PATH]]`: headless
-/// session by default, relay to the desktop window with `--control`.
+/// `mcp --automation-read-root DIR --automation-write-root DIR`: headless session, confined to
+/// those folders. `mcp --control PORT`: relay to the desktop window instead.
 fn mcp_command(args: &[String]) -> Result<(), String> {
     let mut port: Option<u16> = None;
+    let mut read_root: Option<std::path::PathBuf> = None;
+    let mut write_root: Option<std::path::PathBuf> = None;
     let mut auth = craft_automation::args::ControlOptions::default();
     let mut i = 0;
     while i < args.len() {
@@ -113,11 +115,27 @@ fn mcp_command(args: &[String]) -> Result<(), String> {
                         .map_err(|_| format!("mcp: --control {value}: expected a port"))?,
                 );
             }
+            flag @ ("--automation-read-root" | "--automation-write-root") => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| format!("mcp: {flag} needs a folder"))?;
+                let slot = if flag == "--automation-read-root" {
+                    &mut read_root
+                } else {
+                    &mut write_root
+                };
+                if slot.replace(value.into()).is_some() {
+                    return Err(format!("mcp: {flag} given twice"));
+                }
+            }
             "-h" | "--help" => {
                 println!(
-                    "usage: stencilcraft-cli mcp [--control PORT [--control-token TOKEN | --control-token-file PATH]]"
+                    "usage: stencilcraft-cli mcp --automation-read-root DIR --automation-write-root DIR\n       stencilcraft-cli mcp --control PORT [--control-token TOKEN | --control-token-file PATH]"
                 );
-                println!("      Without --control the server owns a headless session.");
+                println!(
+                    "      Without --control the server owns a headless session and only reads\n      files below the read root and writes files below the write root."
+                );
                 println!(
                     "      With --control PORT every request is relayed to the running app's\n      control socket, so agents drive the document that is open in the window."
                 );
@@ -131,6 +149,9 @@ fn mcp_command(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     match port {
+        Some(_) if read_root.is_some() || write_root.is_some() => {
+            Err("mcp: --control takes no automation roots: the desktop app is not confined".into())
+        }
         Some(port) => {
             let names = craft_automation::args::EnvNames::for_app("STENCILCRAFT");
             let auth = craft_automation::args::ControlOptions::resolve_tokens(auth, &names)
@@ -144,16 +165,27 @@ fn mcp_command(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("mcp: {e}"))?;
             mcp_proxy::run(port, &token)
         }
-        None => mcp_loop(),
+        None => {
+            let (Some(read), Some(write)) = (read_root, write_root) else {
+                return Err(
+                    "mcp: --automation-read-root DIR and --automation-write-root DIR are required: \
+                     the agent session only touches files below them"
+                        .into(),
+                );
+            };
+            let roots =
+                stencilcraft_mcp::Roots::new(&read, &write).map_err(|e| format!("mcp: {e}"))?;
+            mcp_loop(roots)
+        }
     }
 }
 
-fn mcp_loop() -> Result<(), String> {
+fn mcp_loop(roots: stencilcraft_mcp::Roots) -> Result<(), String> {
     use std::io::Write as _;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    let mut session = stencilcraft_mcp::Session::default();
+    let mut session = stencilcraft_mcp::Session::default().with_roots(roots);
     let mut input = stdin.lock();
     while let Some(line) = read_mcp_line(&mut input, &mut out)? {
         match session.handle_stdio_line(&line) {
@@ -399,7 +431,8 @@ fn print_help() {
         "{}",
         mail_merge::USAGE.replace("usage: stencilcraft-cli ", "  ")
     );
-    println!("  mcp [--control PORT [--control-token TOKEN | --control-token-file PATH]]");
+    println!("  mcp --automation-read-root DIR --automation-write-root DIR");
+    println!("  mcp --control PORT [--control-token TOKEN | --control-token-file PATH]");
     println!("      MCP and legacy JSON-lines control on stdio (docs/mcp.md).");
     println!("      With --control, requests drive the document open in the desktop app.");
     println!("  cut --in FILE [--model ID] [--media …] [--bbox] [--out FILE] [--device DEV]");

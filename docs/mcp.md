@@ -7,7 +7,8 @@ Two agent-facing surfaces share one core (`crates/mcp`):
   against the document on screen.
 
 The MCP server supports protocol version `2025-03-26`, initialization, ping, tool discovery,
-and tool calls. Add it to an MCP client with `stencilcraft-cli mcp` as the server command.
+and tool calls. Add it to an MCP client with
+`stencilcraft-cli mcp --automation-read-root DIR --automation-write-root DIR` as the server command.
 Messages are newline-delimited JSON-RPC; notifications receive no response. Tool results
 are JSON encoded as text content, and operation errors are returned with `isError: true`.
 The session rejects messages over 64 MiB and batches over 4096 entries before dispatch; an
@@ -17,6 +18,14 @@ control responses. JSON-RPC envelope validation is shared through `craft-jsonrpc
 MCP initialization, version negotiation and tool envelopes are shared through `craft-mcp`.
 Its compatibility policy retains calls before initialization and batched initialization for
 existing clients. StencilCraft retains its own tools and legacy control methods.
+`stencilcraft-cli mcp` refuses to start without `--automation-read-root DIR` and
+`--automation-write-root DIR`. Relative paths in requests start in the matching root, and a path
+that resolves outside it (`..`, an absolute path, a symlink) is refused, for `doc.open`,
+`import.file`, `font.file` (including fonts stored inside opened native documents) on read, and
+every export, save, tile and `machine.dry_run` path on write. A document can open with a missing
+font under the read root. Its saved outlines remain visible, but editing the text may require
+restoring the font. A dangling link in the font path is refused. The bridge
+(`--control`) refuses root flags. It connects to the desktop app with a per-launch token.
 The stdio server's session is headless. The desktop app's `--control` socket is different: it
 queues each request onto the UI thread and handles it against the engine behind the visible
 canvas, so `doc.summary` reports the open document, edits are undoable in the app, and the
@@ -24,15 +33,14 @@ window repaints. Requests are answered between frames, and only while the window
 `stencilcraft-cli mcp --control 7979` runs the same server as a bridge: tool calls are
 forwarded to the app's `--control` socket instead of a private headless session, so an agent
 opening `stencilcraft-cli mcp --control …` in an MCP client edits the document the user can
-see. File paths refer to the server's filesystem; tools can read and write files accessible
-to the process. The control socket listens on `127.0.0.1` only and every connection must sign in
+see. On that `--control` bridge, file paths refer to the desktop app's filesystem and tools can
+read and write files accessible to that process. The socket listens on `127.0.0.1` only.
+Every connection must sign in
 with a per-launch token before any request is read (the `auth` and `auth.challenge` frames of
-`craft-automation`). The app prints a generated token to stderr at start; give it a fixed one with
+`craft-automation`). The app prints a generated token to stderr at startup. To supply a token, use
 `--control-token TOKEN`, `--control-token-file PATH` (created with mode 0600 when missing), or
 `STENCILCRAFT_CONTROL_TOKEN` / `STENCILCRAFT_CONTROL_TOKEN_FILE`. The bridge takes the same
-flags and variables, and refuses to start without a token. Without the token no local process or web
-page can reach the socket. Review what connected clients do: a signed-in client can still read and
-write any file the process can.
+flags and variables and requires a token. Review the permissions of connected clients.
 
 The MCP tool names are `doc_open`, `doc_save`, `doc_summary`, `kerf_apply`, `export_svg`,
 `export_dxf`, `export_gcode`, `export_pdf`, `export_image`, `import_file`, `tile_run`,

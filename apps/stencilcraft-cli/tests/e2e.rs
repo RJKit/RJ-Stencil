@@ -17,6 +17,18 @@ fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_stencilcraft-cli"))
 }
 
+/// `stencilcraft-cli mcp` confined to `dir`, which the agent entry point requires.
+fn mcp_in(dir: &std::path::Path) -> Command {
+    let mut command = bin();
+    command
+        .arg("mcp")
+        .arg("--automation-read-root")
+        .arg(dir)
+        .arg("--automation-write-root")
+        .arg(dir);
+    command
+}
+
 fn ws_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -866,8 +878,7 @@ fn print_cut_cli_writes_registration_sheet() {
 #[test]
 fn mcp_stdio_interactive_handshake_and_tools() {
     use std::io::{BufRead, BufReader};
-    let mut child = bin()
-        .arg("mcp")
+    let mut child = mcp_in(&std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1211,8 +1222,7 @@ fn export_gcode_parity_across_desktop_cli_and_mcp() {
 
     // MCP surface over stdio.
     let mcp_out = dir.join("mcp.gcode");
-    let mut child = bin()
-        .arg("mcp")
+    let mut child = mcp_in(&dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1336,8 +1346,7 @@ fn mcp_process_executes_vectorcraft_primitives_and_undo_redo() {
         .map(serde_json::Value::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    let mut child = bin()
-        .arg("mcp")
+    let mut child = mcp_in(&std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1489,4 +1498,99 @@ fn import_trace_and_raster_pdf_exports() {
         .expect("starts");
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("threshold"));
+}
+
+#[test]
+fn mcp_refuses_to_start_without_both_roots() {
+    let dir = std::env::temp_dir();
+    for args in [
+        vec!["mcp"],
+        vec!["mcp", "--automation-read-root", dir.to_str().unwrap()],
+        vec!["mcp", "--automation-write-root", dir.to_str().unwrap()],
+    ] {
+        let out = bin().args(&args).output().expect("CLI starts");
+        assert!(!out.status.success(), "{args:?} must not start");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--automation-read-root"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let mixed = bin()
+        .args([
+            "mcp",
+            "--control",
+            "9",
+            "--automation-read-root",
+            dir.to_str().unwrap(),
+            "--automation-write-root",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("CLI starts");
+    assert!(!mixed.status.success(), "--control must reject root flags");
+    assert!(
+        String::from_utf8_lossy(&mixed.stderr).contains("--control takes no automation roots"),
+        "{}",
+        String::from_utf8_lossy(&mixed.stderr)
+    );
+}
+
+#[test]
+fn mcp_session_cannot_write_or_read_outside_its_roots() {
+    let base = std::env::temp_dir().join(format!("stencilcraft-mcp-roots-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (read, write, outside) = (base.join("read"), base.join("write"), base.join("outside"));
+    for d in [&read, &write, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let escape = outside.join("escaped.svg");
+    let mut requests = vec![
+        serde_json::json!({"id": 1, "method": "export.svg", "params": {"path": escape}}),
+        serde_json::json!({"id": 2, "method": "export.svg", "params": {"path": "../outside/escaped.svg"}}),
+        serde_json::json!({"id": 3, "method": "doc.open", "params": {"path": "/etc/hostname"}}),
+        serde_json::json!({"id": 4, "method": "export.svg", "params": {"path": "inside.svg"}}),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, write.join("link")).unwrap();
+        requests.push(serde_json::json!({"id": 5, "method": "export.svg", "params": {"path": "link/escaped.svg"}}));
+    }
+    let input = requests
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut child = bin()
+        .args(["mcp", "--automation-read-root"])
+        .arg(&read)
+        .arg("--automation-write-root")
+        .arg(&write)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start MCP");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().expect("MCP exits");
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("response line"))
+        .collect();
+    let refused = |id: u64| lines.iter().find(|l| l["id"] == id).expect("response")["ok"] == false;
+    assert!(refused(1) && refused(2) && refused(3), "{lines:?}");
+    assert!(!refused(4), "{lines:?}");
+    #[cfg(unix)]
+    assert!(refused(5), "{lines:?}");
+    assert!(
+        !escape.exists(),
+        "a file was written outside the write root"
+    );
+    assert!(write.join("inside.svg").exists());
+    let _ = std::fs::remove_dir_all(&base);
 }
