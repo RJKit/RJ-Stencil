@@ -8,6 +8,7 @@ description = "StencilCraft command model, undo/redo, and document editing"
 
 [dependencies]
 craft-barcode = { workspace = true }
+craft-csv = { workspace = true }
 craft-svg = { workspace = true }
 craft-text = { workspace = true, features = ["find"] }
 kurbo = { workspace = true }

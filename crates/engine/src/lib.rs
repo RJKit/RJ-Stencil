@@ -697,6 +697,12 @@ pub enum Command {
     /// Initials centred in one of the built-in frames (text and frame shapes).
     #[serde(rename = "text.monogram")]
     TextMonogram(text::TextMonogram),
+    /// Mail merge (`text/mail_merge.rs`; params and the placeholder rule in `docs/mcp.md` ›
+    /// Mail merge). The document is the template: each data row of `csv` gives one copy with
+    /// the `{column}` placeholders of its live text filled, laid out in a grid of `columns`
+    /// copies per row, `gap_mm` apart. One undo step.
+    #[serde(rename = "text.mail-merge")]
+    TextMailMerge(text::mail_merge::MailMerge),
     /// Document and canvas commands (groups, arrange, layers, pages, guides, snapping,
     /// measuring, selection, clipboard, repeat transforms, metadata): see `document.rs`.
     /// Untagged, so they keep the same `{"command", "params"}` shape as the rest.
@@ -878,6 +884,8 @@ pub enum Effect {
     Fonts {
         families: Vec<text::FontFamily>,
     },
+    /// `text.mail-merge`: the copies made, and what did not match.
+    MailMerged(text::mail_merge::MailMergeReport),
     Document(document::DocumentEffect),
     /// A production query's result: machines, mat layout, cut job or print sheets.
     Production(ProductionEffect),
@@ -1155,6 +1163,7 @@ impl Engine {
                 | Command::TextToOutlines { .. }
                 | Command::TextUngroup { .. }
                 | Command::TextMonogram(_)
+                | Command::TextMailMerge(_)
                 | Command::Production(_)
         );
         let drawn = matches!(
@@ -2342,7 +2351,8 @@ impl Engine {
             | Command::TextToOutlines { .. }
             | Command::TextUngroup { .. }
             | Command::TextFonts { .. }
-            | Command::TextMonogram(_)) => text::run(self, command),
+            | Command::TextMonogram(_)
+            | Command::TextMailMerge(_)) => text::run(self, command),
             Command::Document(_) => Err(EngineError::Internal(
                 "document commands run through document::run".to_string(),
             )),

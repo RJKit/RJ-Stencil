@@ -7,6 +7,8 @@
 //! - `import --in FILE --out DOC` — SVG/DXF/CDR/CMX/HP-GL/PDF/EPS/AI vectors or a raster image to place
 //!   (`.studio` / `.studio3` Silhouette Studio documents are read by `crates/studio`)
 //! - `trace --in IMAGE|DOC --out DOC [options]` — trace a placed image into cut contours
+//! - `mail-merge --in TEMPLATE --csv DATA.csv --out DOC [--columns N] [--gap MM]` — one filled
+//!   copy of the template per CSV row (`{column}` placeholders in live text)
 //! - `mcp [--control PORT]` — MCP and legacy JSON-lines control on stdio (see docs/mcp.md);
 //!   with `--control`, requests are relayed to the running desktop app
 //! - `make-starter --out FILE` — write the canonical starter document
@@ -16,6 +18,7 @@
 
 mod cut;
 mod import;
+mod mail_merge;
 mod mcp_proxy;
 mod pipeline;
 mod run;
@@ -47,6 +50,7 @@ fn main() -> Result<(), String> {
         }
         Some("import") => import::import_command(&args[1..]),
         Some("trace") => import::trace_command(&args[1..]),
+        Some("mail-merge") => mail_merge::command(&args[1..]),
         Some("trace-image") => trace_image_command(&args[1..]),
         Some("print-cut") => print_cut_command(&args[1..]),
         Some("mcp") => mcp_command(&args[1..]),
@@ -360,6 +364,10 @@ fn print_help() {
     println!("  print-cut --in FILE.stencilcraft --out SHEET.svg");
     println!(
         "      Export artwork and three registration marks for a manually aligned print/cut workflow."
+    );
+    println!(
+        "{}",
+        mail_merge::USAGE.replace("usage: stencilcraft-cli ", "  ")
     );
     println!("  mcp [--control PORT]");
     println!("      MCP and legacy JSON-lines control on stdio (docs/mcp.md).");

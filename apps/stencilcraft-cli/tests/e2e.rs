@@ -575,6 +575,73 @@ fn trace_image_cli_imports_png_to_native_document() {
 }
 
 #[test]
+fn mail_merge_cli_fills_a_template_from_a_csv_file() {
+    use stencilcraft_engine::{Command as EngineCommand, Engine};
+    let dir = fresh_out_dir();
+    let template = dir.join("badge.stencilcraft");
+    let data = dir.join("guests.csv");
+    let merged = dir.join("badges.stencilcraft");
+    let mut engine = Engine::default();
+    for command in [
+        r#"{"command":"shape.add-rect","params":{"x":10,"y":10,"width":60,"height":30}}"#,
+        r#"{"command":"text.add","params":{"text":"{name} / {table}","font":{"family":"StencilCraft Single Line"},"size":24,"x":14,"y":28}}"#,
+    ] {
+        let command: EngineCommand = serde_json::from_str(command).expect("command parses");
+        engine.run(command).expect("template builds");
+    }
+    stencilcraft_doc::save_to(&engine.doc, &template.to_string_lossy()).expect("template saved");
+    std::fs::write(
+        &data,
+        "Name,Notes\r\n\"Lovelace, Ada\",vip\r\nGrace,\r\nKatherine,late\r\n",
+    )
+    .expect("csv written");
+
+    let run = |csv: &PathBuf, out: &PathBuf| {
+        let mut cmd = bin();
+        cmd.args([
+            "mail-merge",
+            "--in",
+            &template.to_string_lossy(),
+            "--csv",
+            &csv.to_string_lossy(),
+            "--out",
+            &out.to_string_lossy(),
+            "--columns",
+            "2",
+        ]);
+        cmd.output().expect("mail-merge command starts")
+    };
+    let out = run(&data, &merged);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    expect_exit0(&out, &stdout);
+    assert!(
+        stdout.contains("placeholders with no column: table"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("columns not used: Notes"), "{stdout}");
+    let doc = stencilcraft_doc::load_from(&merged.to_string_lossy()).expect("merged document");
+    assert_eq!(doc.shape_count(), 6);
+    let texts: Vec<&str> = doc
+        .shapes()
+        .filter_map(|shape| shape.text.as_deref())
+        .map(|text| text.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "Lovelace, Ada / {table}",
+            "Grace / {table}",
+            "Katherine / {table}"
+        ]
+    );
+
+    // A missing CSV is an error, and no document is written.
+    let never = dir.join("never.stencilcraft");
+    expect_exit1(&run(&dir.join("absent.csv"), &never), "absent csv");
+    assert!(!never.exists());
+}
+
+#[test]
 fn print_cut_cli_writes_registration_sheet() {
     let dir = fresh_out_dir();
     let target = dir.join("starter-print-cut.svg");

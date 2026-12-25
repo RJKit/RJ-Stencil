@@ -10,6 +10,7 @@
 //! Every input is untrusted: sizes, counts and coordinates are capped and checked finite, and
 //! font files are read with a size cap and parsed by bounds-checked readers.
 
+pub mod mail_merge;
 mod single_line;
 
 use std::io::Read as _;
@@ -397,6 +398,7 @@ pub(crate) fn run(engine: &mut Engine, command: Command) -> Result<Effect, Engin
             families: fonts(&query),
         }),
         Command::TextMonogram(monogram) => add_monogram(engine, monogram),
+        Command::TextMailMerge(merge) => mail_merge::run(engine, merge),
         other => Err(EngineError::Internal(format!(
             "text: {other:?} is not a text command"
         ))),
