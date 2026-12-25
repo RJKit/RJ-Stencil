@@ -63,6 +63,13 @@ impl StencilApp {
         command
     }
 
+    pub(crate) fn network_jobs(
+        &self,
+        send: bool,
+    ) -> Vec<(stencilcraft_doc::Document, HardwareCommand)> {
+        self.jobs_for_command(self.network_cut_command(send))
+    }
+
     /// The address, the settings `caps` takes from the app, and the validate and send buttons.
     pub fn network_send_ui(&mut self, ui: &mut egui::Ui, caps: &Capabilities) {
         Divider::horizontal().show(ui);
@@ -136,19 +143,26 @@ impl StencilApp {
             .id_salt("send-network-mirror")
             .show(ui);
 
-        // The cut takes every visible path, which the export above may not.
-        let _ = Text::new(i18n::t(
-            "Load the material and selected tool. The action applies to all visible paths.",
-        ))
-        .show(ui);
+        let grouped = self.send.mode != crate::send_modes::SendMode::Standard;
+        let _ = Text::new(i18n::t(if grouped {
+            "Load the material and selected tool. Only enabled rows will be sent, using each row’s settings."
+        } else {
+            "Load the material and selected tool. The action applies to all visible paths."
+        })).show(ui);
         let (included, total) = crate::machine_catalog::make_export_counts(&self.engine.doc);
         if included < total {
             let _ = Text::new(i18n::t(
-                "The network cut also sends the paths that Export leaves out.",
+                "The network cut can include paths that Export leaves out.",
             ))
             .show(ui);
         }
-        let ready = !self.send.network_address.trim().is_empty();
+        let ready = !self.send.network_address.trim().is_empty()
+            && (!grouped
+                || self
+                    .send
+                    .rows
+                    .iter()
+                    .any(|row| row.enabled && row.shapes > 0));
         for (label, send) in [
             ("Validate network cut", false),
             ("Send cut over network", true),
@@ -159,8 +173,8 @@ impl StencilApp {
                 .show(ui)
                 .clicked()
             {
-                let command = self.network_cut_command(send);
-                self.start_hardware(command, crate::framework::root_wake(ui.ctx()));
+                let jobs = self.network_jobs(send);
+                self.start_hardware_jobs(jobs, crate::framework::root_wake(ui.ctx()));
             }
         }
     }

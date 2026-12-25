@@ -511,7 +511,7 @@ impl StencilApp {
         self.jobs_for_command(self.cut_command(send))
     }
 
-    fn jobs_for_command(
+    pub(crate) fn jobs_for_command(
         &self,
         base: stencilcraft_engine::HardwareCommand,
     ) -> Vec<(Document, stencilcraft_engine::HardwareCommand)> {
@@ -687,12 +687,12 @@ impl StencilApp {
         for (index, bytes) in streams.iter().enumerate() {
             let file = plot_path(&path, index, count);
             let result = if count > 1 {
-                use std::io::Write as _;
-                std::fs::File::create_new(&file).and_then(|mut output| output.write_all(bytes))
+                craft_atomic::write_new(&file, bytes)
             } else {
-                std::fs::write(&file, bytes)
+                craft_atomic::atomic_write(&file, bytes)
             };
             if let Err(error) = result {
+                lines.push(crate::i18n::t("Plot data export incomplete."));
                 lines.push(format!("{}: {error}", file.display()));
                 self.send.summary = Some(lines);
                 return;
@@ -784,6 +784,9 @@ mod tests {
         assert_eq!(app.plot_data_count(), 2);
         app.send.rows[0].enabled = false;
         assert_eq!(app.plot_data_count(), 1);
+        let network = app.network_jobs(false);
+        assert_eq!(network.len(), 1);
+        assert!(network[0].0.get_shape(first).is_none());
         app.send.rows[0].enabled = true;
         let second = plot_path(&path, 1, 2);
         std::fs::write(&second, b"keep").unwrap();
