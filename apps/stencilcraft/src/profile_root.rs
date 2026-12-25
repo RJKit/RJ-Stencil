@@ -42,6 +42,12 @@ fn non_empty_abs(env: &impl Fn(&str) -> Option<OsString>, key: &str) -> Option<P
     if path.is_absolute() { Some(path) } else { None }
 }
 
+#[cfg(not(any(target_os = "windows", unix)))]
+fn extra_forbidden_roots(_env: &impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(any(target_os = "windows", unix))]
 fn extra_forbidden_roots(env: &impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     #[cfg(target_os = "windows")]

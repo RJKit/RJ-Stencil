@@ -62,15 +62,10 @@ impl StencilApp {
         let Some(preview) = self.print_preview.as_ref() else {
             return;
         };
-        let marks = self.prefs.print_cut_marks.then(|| {
-            let m = self.prefs.marks;
-            stencilcraft_ui_egui::styled_mark_rects(
-                preview.page_mm.0,
-                preview.page_mm.1,
-                m.geometry(),
-                m.style(),
-            )
-        });
+        let marks = self
+            .prefs
+            .print_cut_marks
+            .then(|| self.page_marks(preview.page_mm.0, preview.page_mm.1));
         let texture = preview.texture.clone();
         let page_mm = preview.page_mm;
         let mut open = true;

@@ -19,6 +19,19 @@ pub fn export(doc: &Document) -> Result<Vec<u8>, PdfError> {
         paths: Vec::new(),
         images: Vec::new(),
     };
+    for placed in &doc.images {
+        let (pixels, [x, y, width, height]) = stencilcraft_raster::burn_pixels(placed)
+            .map_err(|error| PdfError::Model(error.to_string()))?;
+        page.images.push(craft_file_import::write::OutputImage {
+            x,
+            y,
+            width,
+            height,
+            width_px: pixels.width(),
+            height_px: pixels.height(),
+            rgba: pixels.into_raw(),
+        });
+    }
     for op in doc
         .operations
         .iter()
@@ -101,5 +114,35 @@ mod tests {
         let mut bad = doc.clone();
         bad.board.width_mm = f64::NAN;
         assert!(export(&bad).is_err());
+    }
+
+    #[test]
+    fn embeds_placed_raster_images_in_pdf_page() {
+        let mut doc = Document::default();
+        doc.board.width_mm = 60.0;
+        doc.board.height_mm = 40.0;
+        let pixels =
+            stencilcraft_raster::RgbaImage::from_raw(4, 4, [0x20u8, 0x80, 0xc0, 0xff].repeat(16))
+                .unwrap();
+        let mut image = stencilcraft_raster::place(&pixels, "sticker.png", 96.0).unwrap();
+        image.x_mm = 5.0;
+        image.y_mm = 6.0;
+        image.width_mm = 20.0;
+        image.height_mm = 15.0;
+        doc.push_image(image).unwrap();
+        let pdf_with_image = export(&doc).unwrap();
+        assert!(pdf_with_image.starts_with(b"%PDF-1.4"));
+        assert!(pdf_with_image.trim_ascii_end().ends_with(b"%%EOF"));
+        let empty_doc = Document {
+            board: doc.board.clone(),
+            ..Document::default()
+        };
+        let pdf_empty = export(&empty_doc).unwrap();
+        assert!(
+            pdf_with_image.len() > pdf_empty.len(),
+            "PDF with placed image should include embedded image stream ({} <= {})",
+            pdf_with_image.len(),
+            pdf_empty.len()
+        );
     }
 }

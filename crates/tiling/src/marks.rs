@@ -49,8 +49,8 @@ pub fn add_marks(piece: &mut Document, tile: &Tile, overlap_mm: f64) -> Result<(
         bracket(Bracket::BottomLeft, w, h),
     ];
     // A guide at `overlap_mm` marks the edge of the neighbouring sheet that this one
-    // overlaps: its left neighbour ends there (column guides) and its bottom
-    // neighbour ends there (row guides).
+    // overlaps: its left neighbour ends there (column guides) and the sheet above
+    // it ends there (row guides).
     if overlap_mm > 0.0 {
         if tile.col > 0 && overlap_mm + GUIDE_STROKE_MM < w {
             paths.extend(edge_ticks_vertical(overlap_mm, h));
@@ -92,7 +92,8 @@ enum Bracket {
     BottomLeft,
 }
 
-/// An L-shaped bracket at one corner, arms lying along the two adjacent sheet edges.
+/// An L-shaped bracket at one corner, arms lying along the two adjacent sheet edges. The sheet
+/// is y down, like the document.
 fn bracket(corner: Bracket, w: f64, h: f64) -> BezPath {
     let m = MARK_MARGIN_MM;
     let a = MARK_ARM_MM;
@@ -100,22 +101,6 @@ fn bracket(corner: Bracket, w: f64, h: f64) -> BezPath {
     // Walk the outside of the L, then back along the inside: one closed polygon.
     let points = match corner {
         Bracket::TopLeft => vec![
-            Point::new(m, h - m),
-            Point::new(m + a, h - m),
-            Point::new(m + a, h - m - t),
-            Point::new(m + t, h - m - t),
-            Point::new(m + t, h - m - a),
-            Point::new(m, h - m - a),
-        ],
-        Bracket::TopRight => vec![
-            Point::new(w - m, h - m),
-            Point::new(w - m - a, h - m),
-            Point::new(w - m - a, h - m - t),
-            Point::new(w - m - t, h - m - t),
-            Point::new(w - m - t, h - m - a),
-            Point::new(w - m, h - m - a),
-        ],
-        Bracket::BottomLeft => vec![
             Point::new(m, m),
             Point::new(m + a, m),
             Point::new(m + a, m + t),
@@ -123,11 +108,27 @@ fn bracket(corner: Bracket, w: f64, h: f64) -> BezPath {
             Point::new(m + t, m + a),
             Point::new(m, m + a),
         ],
+        Bracket::TopRight => vec![
+            Point::new(w - m, m),
+            Point::new(w - m - a, m),
+            Point::new(w - m - a, m + t),
+            Point::new(w - m - t, m + t),
+            Point::new(w - m - t, m + a),
+            Point::new(w - m, m + a),
+        ],
+        Bracket::BottomLeft => vec![
+            Point::new(m, h - m),
+            Point::new(m + a, h - m),
+            Point::new(m + a, h - m - t),
+            Point::new(m + t, h - m - t),
+            Point::new(m + t, h - m - a),
+            Point::new(m, h - m - a),
+        ],
     };
     polygon(&points)
 }
 
-/// Two vertical ticks at `x`, one at the bottom edge and one at the top edge, so the
+/// Two vertical ticks at `x`, one at the top edge and one at the bottom edge, so the
 /// guide survives trimming or loss of either end.
 fn edge_ticks_vertical(x: f64, h: f64) -> Vec<BezPath> {
     let half = GUIDE_STROKE_MM * 0.5;
@@ -218,6 +219,23 @@ mod tests {
             assert!(b.x1 <= 200.0 - MARK_MARGIN_MM + 1e-9, "{b:?}");
             assert!(b.y1 <= 150.0 - MARK_MARGIN_MM + 1e-9, "{b:?}");
         }
+    }
+
+    #[test]
+    fn the_bottom_right_corner_is_the_one_without_a_bracket() {
+        let mut piece = sheet(200.0, 150.0);
+        add_marks(&mut piece, &tile(0, 0), 10.0).unwrap();
+        // (is right, is bottom) of each bracket. The document is y down.
+        let mut corners: Vec<(bool, bool)> = piece.layers[0]
+            .members
+            .iter()
+            .map(|id| {
+                let centre = piece.get_shape(*id).unwrap().bounds().unwrap().center();
+                (centre.x > 100.0, centre.y > 75.0)
+            })
+            .collect();
+        corners.sort_unstable();
+        assert_eq!(corners, [(false, false), (false, true), (true, false)]);
     }
 
     #[test]

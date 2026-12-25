@@ -64,15 +64,18 @@ pub fn mark_rects(width: f64, height: f64, geometry: [f64; 3]) -> Vec<[f64; 4]> 
         height,
         geometry,
         stencilcraft_layout::MarkStyle::Silhouette,
+        None,
     )
 }
 
-/// [`mark_rects`] in `style`: Silhouette's three marks, or a bracket at every corner.
+/// [`mark_rects`] in `style`: Silhouette's three marks, or a bracket at every corner. With
+/// `compact_art` (the bounds of what prints) the right and bottom marks move in to it.
 pub fn styled_mark_rects(
     width: f64,
     height: f64,
     geometry: [f64; 3],
     style: stencilcraft_layout::MarkStyle,
+    compact_art: Option<kurbo::Rect>,
 ) -> Vec<[f64; 4]> {
     let [length, thickness, inset] = geometry;
     let page = stencilcraft_layout::PageOptions {
@@ -82,8 +85,9 @@ pub fn styled_mark_rects(
         mark_length_mm: length,
         mark_thickness_mm: thickness,
         mark_inset_mm: inset,
+        compact: compact_art.is_some(),
     };
-    stencilcraft_layout::registration_marks(&page, style)
+    stencilcraft_layout::registration_marks(&page, style, compact_art)
 }
 
 /// The unit lengths are shown in (Preferences › Units). The document is always millimetres;
@@ -203,6 +207,8 @@ pub struct CanvasOptions {
     pub mark_geometry: [f64; 3],
     /// Four corner brackets instead of Silhouette's three marks.
     pub four_marks: bool,
+    /// Compact marks: the bounds of what prints, which the right and bottom marks move in to.
+    pub compact_art: Option<kurbo::Rect>,
     pub show_selection_bounds: bool,
     pub theme: ColorTheme,
     /// View › Outline View: every line a hairline, whatever its weight.
@@ -248,6 +254,7 @@ impl Default for CanvasOptions {
             print_cut_marks: false,
             mark_geometry: DEFAULT_MARK_GEOMETRY,
             four_marks: false,
+            compact_art: None,
             show_selection_bounds: true,
             theme: ColorTheme::Dark,
             outline_view: false,
@@ -854,6 +861,68 @@ fn artwork_fill(
         .and_then(parse_hex_colour)
 }
 
+/// Whether a shape belongs to a Cut operation with active kerf compensation.
+fn shape_has_active_kerf(doc: &stencilcraft_doc::Document, shape_id: u64) -> bool {
+    let doc_kerf = doc.kerf.width_mm.is_finite() && doc.kerf.width_mm > 0.0;
+    doc.operations.iter().any(|op| {
+        op.kind == stencilcraft_doc::OperationKind::Cut
+            && op.members.contains(&shape_id)
+            && (doc_kerf || (op.settings.kerf_mm.is_finite() && op.settings.kerf_mm > 0.0))
+    })
+}
+
+/// Paints original uncompensated closed contours as faint dashes beneath the compensated
+/// kerf preview so the offset direction and magnitude are visible at a glance.
+fn paint_kerf_source_overlay(
+    painter: &ContentPainterCx<'_>,
+    source: &stencilcraft_doc::Document,
+    view: &View,
+    palette: Palette,
+) {
+    let base_color = palette.cut_line.linear_multiply(0.65);
+    for layer in &source.layers {
+        if !layer.visible {
+            continue;
+        }
+        for shape in layer
+            .members
+            .iter()
+            .filter_map(|id| source.get_shape(*id))
+            .filter(|shape| !shape.hidden && shape_has_active_kerf(source, shape.id))
+        {
+            for (index, pl) in stencilcraft_geom::path_to_polylines(
+                &shape.path,
+                stencilcraft_geom::DEFAULT_FLATTEN_STEPS,
+            )
+            .into_iter()
+            .enumerate()
+            {
+                if !pl.closed || pl.points.len() < 3 {
+                    continue;
+                }
+                let color = if shape.production.hidden_contours.contains(&index) {
+                    base_color.linear_multiply(0.3)
+                } else {
+                    base_color
+                };
+                let mut screen: Vec<egui::Pos2> =
+                    pl.points.iter().map(|p| view.world_to_screen(*p)).collect();
+                if let Some(first) = pl.points.first() {
+                    screen.push(view.world_to_screen(*first));
+                }
+                painter.with_draw(|draw| {
+                    draw.dashed(
+                        &screen,
+                        Dashes::new(4.0, 3.0),
+                        DataWidth::points(1.0),
+                        DataColor::from(color),
+                    )
+                });
+            }
+        }
+    }
+}
+
 /// The ink of a guide layer's lines.
 pub const GUIDE_LAYER_INK: egui::Color32 = egui::Color32::from_rgb(140, 146, 158);
 
@@ -872,6 +941,7 @@ pub fn paint_document(
     let CanvasLayers {
         backdrop,
         image_textures,
+        kerf_source,
     } = layers;
     let palette = Palette::for_theme(options.theme);
     // Canvas backing, then (optionally) the cutting mat, then the design
@@ -948,6 +1018,7 @@ pub fn paint_document(
             palette,
             options.mark_geometry,
             options.four_marks,
+            options.compact_art,
         );
     }
 
@@ -985,6 +1056,11 @@ pub fn paint_document(
     }
 
     // Shapes: flatten and convert each polyline to screen space.
+    if options.kerf_preview
+        && let Some(source) = kerf_source
+    {
+        paint_kerf_source_overlay(painter, source, view, palette);
+    }
     let canvas_view = view.to_canvas_view(clip);
     for layer in &doc.layers {
         if !layer.visible {
@@ -1300,6 +1376,7 @@ fn paint_registration_marks(
     palette: Palette,
     geometry: [f64; 3],
     four: bool,
+    compact_art: Option<kurbo::Rect>,
 ) {
     let mark_color = match palette.board {
         c if c.r() > 140 => egui::Color32::from_gray(24),
@@ -1310,8 +1387,13 @@ fn paint_registration_marks(
     } else {
         stencilcraft_layout::MarkStyle::Silhouette
     };
-    for [x, y, w, h] in styled_mark_rects(doc.board.width_mm, doc.board.height_mm, geometry, style)
-    {
+    for [x, y, w, h] in styled_mark_rects(
+        doc.board.width_mm,
+        doc.board.height_mm,
+        geometry,
+        style,
+        compact_art,
+    ) {
         if ![x, y, w, h].iter().all(|v| v.is_finite()) {
             continue;
         }
@@ -1838,6 +1920,8 @@ pub fn even_odd_fill(
 pub struct CanvasLayers<'a> {
     pub backdrop: Option<&'a MatBackdrop>,
     pub image_textures: &'a std::collections::HashMap<u64, egui::TextureId>,
+    /// Uncompensated document painted as a faint dashed reference during `kerf_preview`.
+    pub kerf_source: Option<&'a stencilcraft_doc::Document>,
 }
 
 /// Selection state painted over the canvas.
@@ -2924,6 +3008,7 @@ mod tests {
                     super::CanvasLayers {
                         backdrop: None,
                         image_textures: &Default::default(),
+                        kerf_source: None,
                     },
                     super::CanvasOptions {
                         theme,
@@ -3282,6 +3367,7 @@ mod tests {
                 CanvasLayers {
                     backdrop: None,
                     image_textures: &Default::default(),
+                    kerf_source: None,
                 },
                 CanvasOptions {
                     show_dimensions: true,
@@ -3338,6 +3424,7 @@ mod tests {
                 CanvasLayers {
                     backdrop: None,
                     image_textures: &std::collections::HashMap::new(),
+                    kerf_source: None,
                 },
                 options,
                 &SelectionState::default(),
@@ -3379,6 +3466,7 @@ mod tests {
                     CanvasLayers {
                         backdrop: None,
                         image_textures: &Default::default(),
+                        kerf_source: None,
                     },
                     CanvasOptions {
                         outline_view,
@@ -3420,6 +3508,7 @@ mod tests {
                     CanvasLayers {
                         backdrop: None,
                         image_textures: &Default::default(),
+                        kerf_source: None,
                     },
                     CanvasOptions {
                         show_grid: false,
@@ -3459,6 +3548,7 @@ mod tests {
                     CanvasLayers {
                         backdrop: None,
                         image_textures: &std::collections::HashMap::new(),
+                        kerf_source: None,
                     },
                     CanvasOptions::default(),
                     &SelectionState::default(),
@@ -3509,6 +3599,7 @@ mod tests {
                 CanvasLayers {
                     backdrop: None,
                     image_textures: &std::collections::HashMap::new(),
+                    kerf_source: None,
                 },
                 CanvasOptions::default(),
                 &SelectionState::default(),
@@ -3519,5 +3610,114 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s, egui::Shape::Rect(r) if r.rect == board))
         );
+    }
+
+    #[test]
+    fn kerf_preview_draws_original_dashed_overlay_only_for_closed_cut_shapes_with_kerf() {
+        let count_overlay_dashes = |doc: &stencilcraft_doc::Document, with_source: bool| {
+            let palette = Palette::for_theme(ColorTheme::Dark);
+            let overlay_color = palette.cut_line.linear_multiply(0.65);
+            let view = View {
+                zoom: 2.0,
+                ..View::default()
+            };
+            let clip =
+                egui::Rect::from_min_size(egui::pos2(-500.0, -500.0), egui::vec2(2000.0, 2000.0));
+            let shapes = painted(|p| {
+                paint_document(
+                    p,
+                    clip,
+                    doc,
+                    &view,
+                    CanvasLayers {
+                        backdrop: None,
+                        image_textures: &std::collections::HashMap::new(),
+                        kerf_source: with_source.then_some(doc),
+                    },
+                    CanvasOptions {
+                        kerf_preview: true,
+                        show_grid: false,
+                        ..CanvasOptions::default()
+                    },
+                    &SelectionState::default(),
+                )
+            });
+            shapes
+                .iter()
+                .filter(|s| {
+                    matches!(s, egui::Shape::LineSegment { stroke, .. } if stroke.color == overlay_color)
+                })
+                .count()
+        };
+
+        let mut square = kurbo::BezPath::new();
+        square.move_to((10.0, 10.0));
+        square.line_to((40.0, 10.0));
+        square.line_to((40.0, 40.0));
+        square.line_to((10.0, 40.0));
+        square.close_path();
+
+        let make_doc =
+            |path: kurbo::BezPath, kind: stencilcraft_doc::OperationKind, kerf_mm: f64| {
+                let mut doc = stencilcraft_doc::Document::default();
+                let id = doc.push_shape(0, path).unwrap().id;
+                doc.kerf.width_mm = kerf_mm;
+                doc.operations.push(stencilcraft_doc::Operation {
+                    id: 1,
+                    name: "op".to_string(),
+                    kind,
+                    settings: Default::default(),
+                    color: None,
+                    visible: true,
+                    locked: false,
+                    members: vec![id],
+                    icon: None,
+                });
+                doc
+            };
+
+        let cut_kerf = make_doc(square.clone(), stencilcraft_doc::OperationKind::Cut, 0.4);
+        assert_eq!(count_overlay_dashes(&cut_kerf, false), 0);
+        assert!(
+            count_overlay_dashes(&cut_kerf, true) > 4,
+            "closed Cut shape with active kerf should show dashed original overlay"
+        );
+
+        let cut_zero = make_doc(square.clone(), stencilcraft_doc::OperationKind::Cut, 0.0);
+        assert_eq!(count_overlay_dashes(&cut_zero, true), 0);
+
+        let engrave_kerf = make_doc(
+            square.clone(),
+            stencilcraft_doc::OperationKind::Engrave,
+            0.4,
+        );
+        assert_eq!(count_overlay_dashes(&engrave_kerf, true), 0);
+
+        let mut open_line = kurbo::BezPath::new();
+        open_line.move_to((10.0, 10.0));
+        open_line.line_to((40.0, 10.0));
+        let open_cut = make_doc(open_line, stencilcraft_doc::OperationKind::Cut, 0.4);
+        assert_eq!(count_overlay_dashes(&open_cut, true), 0);
+
+        // Per-operation kerf enables the overlay even when document-wide kerf is 0.
+        let mut op_kerf = make_doc(square.clone(), stencilcraft_doc::OperationKind::Cut, 0.0);
+        op_kerf.operations[0].settings.kerf_mm = 0.4;
+        assert!(count_overlay_dashes(&op_kerf, true) > 4);
+
+        // A shape in both an earlier Engrave op and a later Cut op with active kerf still gets the overlay.
+        let mut multi_op = make_doc(square, stencilcraft_doc::OperationKind::Engrave, 0.4);
+        let shape_id = multi_op.shapes[0].id;
+        multi_op.operations.push(stencilcraft_doc::Operation {
+            id: 2,
+            name: "cut".to_string(),
+            kind: stencilcraft_doc::OperationKind::Cut,
+            settings: Default::default(),
+            color: None,
+            visible: true,
+            locked: false,
+            members: vec![shape_id],
+            icon: None,
+        });
+        assert!(count_overlay_dashes(&multi_op, true) > 4);
     }
 }

@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use eframe::egui;
 
+#[cfg(not(target_arch = "wasm32"))]
+use craft_host::target::Backend;
 #[cfg(any(test, target_arch = "wasm32"))]
 use craft_host::target::Caps;
-use craft_host::target::{Backend, ShellInfo};
+use craft_host::target::ShellInfo;
 use craft_host::{AppInfo, Host};
 use craft_i18n::Lang;
 use craft_keymap::{Chord, Key, Mods};
@@ -19,7 +21,9 @@ use craft_ui::runtime::commands::{
     AppCatalog, Binding, CommandDef, CommandInput, CommandKind, CommandSet, CommandState,
     CommandStates, Dispatch, EditCommands, FirePhase, Scope,
 };
-use craft_ui::runtime::env::{Direction, SystemReader};
+use craft_ui::runtime::env::Direction;
+#[cfg(not(target_arch = "wasm32"))]
+use craft_ui::runtime::env::SystemReader;
 use craft_ui::runtime::focus::{EditSet, KeyUse};
 use craft_ui::runtime::frame::FrameInput;
 use craft_ui::runtime::keys::{Intent, with_window_intents};
@@ -27,7 +31,9 @@ use craft_ui::shell::embed;
 pub use craft_ui::shell::embed::CloseDecision;
 #[cfg(any(test, target_arch = "wasm32"))]
 use craft_window::system::NoWindows;
-use craft_window::system::{SystemWindows, WindowSystem};
+#[cfg(not(target_arch = "wasm32"))]
+use craft_window::system::SystemWindows;
+use craft_window::system::WindowSystem;
 
 /// The settings folder name and display name the framework's dialogs and the window host use.
 const APP: AppInfo = AppInfo {
@@ -104,7 +110,13 @@ pub(crate) fn tool_catalog(lang: Lang) -> Option<AppCatalog> {
 }
 
 fn ui_fonts_for(lang: Lang) -> UiFonts<'static> {
-    UiFonts::new(&I18nScripts).ui_language(crate::i18n::code(lang))
+    let fonts = UiFonts::new(&I18nScripts).ui_language(crate::i18n::code(lang));
+    // The native build does not embed the suite's script fonts. Let the shared
+    // loader register installed fonts when a label needs glyphs outside the
+    // default faces. The same configuration is used on language changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    let fonts = fonts.on_demand(Arc::new(craft_ui::fonts::SystemCandidates));
+    fonts
 }
 
 /// Workers have no current UI pass. Wake the root window that owns the
@@ -117,7 +129,14 @@ pub(crate) fn root_wake(ctx: &egui::Context) -> craft_host::Wake {
 /// Installs the runtime on the native app's context, with the platform's windows and the
 /// window frame `frame` decided at start, then the interface fonts. Call once, from eframe's
 /// creator.
-pub fn install(ctx: &egui::Context, frame: craft_window::policy::Decision) -> Result<(), String> {
+#[cfg(not(target_arch = "wasm32"))]
+pub fn install(
+    cc: &eframe::CreationContext<'_>,
+    frame: craft_window::policy::Decision,
+) -> Result<(), String> {
+    use craft_platform::clipboard::{Clipboard, SystemClipboard};
+    let ctx = &cc.egui_ctx;
+    let clipboard = SystemClipboard::new().with_wayland_display(cc.winit_window().cloned());
     let wake = root_wake(ctx);
     let system = SystemReader::start(move || wake.wake());
     let spec = spec(
@@ -125,6 +144,7 @@ pub fn install(ctx: &egui::Context, frame: craft_window::policy::Decision) -> Re
         Arc::new(SystemWindows),
     )
     .system(system)
+    .clipboard(Clipboard::new(clipboard))
     .frame(frame);
     install_spec(ctx, spec)
 }
@@ -132,7 +152,18 @@ pub fn install(ctx: &egui::Context, frame: craft_window::policy::Decision) -> Re
 /// Installs the runtime with no window system: for every test harness that runs the app's UI.
 #[cfg(any(test, target_arch = "wasm32"))]
 pub fn install_headless(ctx: &egui::Context) -> Result<(), String> {
+    #[cfg(not(test))]
     let mut shell = ShellInfo::default();
+    // Tests run as Linux on every machine. The harness tells egui so after this setup, and a
+    // shell that took macOS from the build would read Cmd+Z in another way than egui.
+    #[cfg(test)]
+    let mut shell = {
+        use craft_host::target::Os;
+        ctx.set_os(egui::os::OperatingSystem::Nix);
+        ShellInfo::default()
+            .os(Os::Linux)
+            .caps(Caps::native(Os::Linux))
+    };
     // The harness reads the accessibility tree of the window, which has no native menu bar:
     // macOS would otherwise hand the menu to the screen's bar and draw none in the window.
     shell.caps.remove(Caps::NATIVE_MENU_BAR);
@@ -377,28 +408,27 @@ pub(crate) fn press_origin(
         .or_else(|| ui.input(|input| input.pointer.press_origin()))
 }
 
-/// Take clipboard commands together so that a same-frame cut and paste retain
-/// the editor's cut-before-paste ordering.
-pub(crate) fn clipboard_commands(ctx: &egui::Context) -> (bool, bool, bool) {
-    ctx.input_mut(|input| {
-        let mut seen = (false, false, false);
-        input.events.retain(|event| match event {
-            egui::Event::Cut => {
-                seen.0 = true;
-                false
+/// The desktop backend substitutes clipboard events for key presses. Keep only
+/// the canvas commands across input routing, never the potentially large payload.
+#[derive(Default)]
+pub(crate) struct ClipboardCommands {
+    pub cut: bool,
+    pub copy: bool,
+    pub paste: bool,
+}
+
+impl ClipboardCommands {
+    pub fn take_from(&mut self, events: &mut Vec<egui::Event>) {
+        events.retain(|event| {
+            match event {
+                egui::Event::Cut => self.cut = true,
+                egui::Event::Copy => self.copy = true,
+                egui::Event::Paste(_) | egui::Event::PasteImage(_) => self.paste = true,
+                _ => return true,
             }
-            egui::Event::Copy => {
-                seen.1 = true;
-                false
-            }
-            egui::Event::Paste(_) => {
-                seen.2 = true;
-                false
-            }
-            _ => true,
+            false
         });
-        seen
-    })
+    }
 }
 
 /// Text and key events for the on-canvas editor in arrival order.
@@ -505,4 +535,13 @@ impl CanvasInput {
             pointer,
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_clipboard(
+    ctx: &egui::Context,
+    clipboard: craft_platform::clipboard::Clipboard,
+) -> Result<(), String> {
+    let spec = spec(ShellInfo::default(), Arc::new(NoWindows)).clipboard(clipboard);
+    install_spec(ctx, spec)
 }

@@ -93,6 +93,11 @@ fn text_active(app: &StencilApp, ctx: &egui::Context) -> bool {
     crate::framework::editing_text(ctx) || app.text_session.is_some()
 }
 
+pub(crate) fn canvas_editing(app: &StencilApp, ctx: &egui::Context) -> bool {
+    let gate = gate(app, ctx);
+    !app.send_mode && !app.home.shown && !gate.text_editing && !gate.modal
+}
+
 fn gate(app: &StencilApp, ctx: &egui::Context) -> Gate {
     Gate::default()
         .modal(app.modal_open())

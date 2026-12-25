@@ -131,6 +131,19 @@ For headless operation, file exports and editor automation, see the
 [CLI and MCP documentation](docs/mcp.md). The [development guide](docs/development.md)
 covers build dependencies, tests and other developer commands.
 
+### Copy artwork between Craft apps
+
+On desktop, copy paths, a group or a placed image and use **Edit → Paste** in a
+Craft app that supports Craft Objects. In StencilCraft, **Paste in Place** keeps
+the source coordinates. Ordinary Paste shifts the artwork 80 screen pixels down
+and right. One Undo removes the entire paste, including embedded images.
+
+StencilCraft exchanges physical dimensions, path geometry and basic colours.
+Text copied out of StencilCraft travels as outlines. For text, tables and clipped
+groups copied in, StencilCraft uses the sender’s vector or image fallback when
+available. Image clips become transparency. Linked files are never fetched.
+Check the status message and preview the cut paths before sending a job.
+
 ## Status
 
 StencilCraft is under active development. [**ROADMAP.md**](ROADMAP.md) has the stage,

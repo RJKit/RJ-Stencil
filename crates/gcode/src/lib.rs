@@ -198,7 +198,7 @@ pub fn export_report_watched(
             )
         };
         match outcome {
-            Ok(Outcome::Emitted) => {}
+            Ok(Outcome::Emitted) => warn_unapplied_settings(op, &mut warnings),
             Ok(Outcome::Skipped(reason)) => {
                 let why = skip_reason_text(&reason);
                 writer.comment(&format!("operation {} ({kind}) skipped: {why}", op.name));
@@ -219,6 +219,25 @@ pub fn export_report_watched(
         text: writer.finish(),
         warnings,
     })
+}
+
+/// One warning per stored setting the laser export does not carry out, so a value in the
+/// document is never dropped silently. The kind sits between the name and the colon because the
+/// preview reads `operation NAME: reason` as why an operation came out empty.
+fn warn_unapplied_settings(op: &Operation, warnings: &mut Vec<String>) {
+    let kind = op.kind.kind_name();
+    if op.settings.focus_mm != 0.0 {
+        warnings.push(format!(
+            "operation {} ({kind}): focus {} mm is not applied, G-code export has no Z moves",
+            op.name, op.settings.focus_mm
+        ));
+    }
+    if !op.settings.tabs.is_empty() {
+        warnings.push(format!(
+            "operation {} ({kind}): tabs are not applied, contours are cut whole",
+            op.name
+        ));
+    }
 }
 
 /// The `S` word an operation runs at: its own power percent, else the export default

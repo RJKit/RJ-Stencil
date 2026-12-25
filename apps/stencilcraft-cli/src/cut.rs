@@ -4,7 +4,7 @@
 //! capabilities and prints a one-command-per-line transcript without touching
 //! hardware. `--out FILE` writes the exact byte stream to a file. Only
 //! `--device DEV` sends: `usb[:BUS-ADDR]` (`--features usb`), a serial path
-//! (`--features serial`), `tcp:HOST:PORT`, `file:PATH` or `stdout`. Also
+//! (`--features serial`), `tcp://HOST:PORT`, `file:PATH` or `stdout`. Also
 //! `machines` (registry, capabilities) and `devices` (USB discovery, probing).
 
 use stencilcraft_doc::Document;
@@ -12,7 +12,7 @@ use stencilcraft_geom as geom;
 use stencilcraft_machine as machine;
 use stencilcraft_machine::{
     Capabilities, CutJob, CutOrder, CutProgram, CutSettings, DeviceRegistry, LayerPaths,
-    LayerSettings, MachineDriver, Mat, Media, PlotOptions, Registration, ToolKind, TransportSpec,
+    LayerSettings, MachineDriver, Mat, Media, PlotOptions, Registration, ToolKind,
 };
 
 /// Errors from the cut subcommand; printed to stderr as the process message.
@@ -54,7 +54,7 @@ pub struct CutRequest {
     pub model_name: Option<String>,
     /// Extra machine table (same shape as the built-in `machines.toml`).
     pub machines_file: Option<String>,
-    /// Real send target; see `TransportSpec::parse`.
+    /// Real send target; see `stencilcraft_machine::transport_spec`.
     pub device: Option<String>,
     /// Write the encoded stream to this file instead of printing it.
     pub out: Option<String>,
@@ -348,7 +348,7 @@ pub fn run(req: &CutRequest, doc: &Document) -> Result<Vec<String>, CutError> {
     }
     if let Some(device) = &req.device {
         // The deliberate hardware step: the driver validates again before sending.
-        let transport = TransportSpec::parse(device)
+        let transport = machine::transport_spec(device)
             .and_then(|spec| spec.open())
             .map_err(user)?;
         let mut driver = MachineDriver::new(caps, transport);
@@ -454,7 +454,7 @@ fn print_cut_help() {
     println!("  --out FILE        write the encoded stream to FILE (no hardware)");
     println!("  --device DEV      REAL SEND: usb[:BUS-ADDR] (--features usb),");
     println!("                    /dev/ttyUSB0[@BAUD] or serial:PATH (--features serial),");
-    println!("                    tcp:HOST:PORT, file:PATH, stdout");
+    println!("                    tcp://HOST:PORT (or tcp:HOST:PORT), file:PATH, stdout");
     println!("Default: dry run — transcript printed, one command per line. Values outside");
     println!("the machine's documented limits are rejected, never clamped.");
     println!();
@@ -560,7 +560,7 @@ pub fn devices_command(args: &[String]) -> Result<(), String> {
     let reg = registry(None).map_err(|e| e.to_string())?;
     if let Some(i) = args.iter().position(|a| a == "--probe") {
         let dev = args.get(i + 1).ok_or("devices: --probe needs a device")?;
-        let mut t = TransportSpec::parse(dev)
+        let mut t = machine::transport_spec(dev)
             .and_then(|s| s.open())
             .map_err(|e| e.to_string())?;
         let found = reg.probe(t.as_mut()).map_err(|e| e.to_string())?;
@@ -593,7 +593,7 @@ fn usb_devices(reg: &DeviceRegistry, status: bool) -> Result<(), String> {
             dev.product.as_deref().unwrap_or("")
         );
         if status && let Some(caps) = caps {
-            let t = TransportSpec::Usb(Some(dev.location.clone()))
+            let t = machine::TransportSpec::Usb(Some(dev.location.clone()))
                 .open()
                 .map_err(|e| e.to_string())?;
             let mut driver = MachineDriver::new(caps.clone(), t);

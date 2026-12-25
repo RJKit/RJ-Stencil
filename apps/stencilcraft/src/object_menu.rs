@@ -77,14 +77,10 @@ impl StencilApp {
             self.status = "select the shapes and the mask above them".to_string();
             return;
         }
-        // Paint order: the last selected shape in the document is the topmost.
-        let order: Vec<u64> = self
-            .engine
-            .doc
-            .shapes()
-            .map(|s| s.id)
-            .filter(|id| self.selected_shapes.contains(id))
-            .collect();
+        let order = stencilcraft_engine::document::back_to_front(
+            &self.engine.doc,
+            self.selected_shapes.iter().copied(),
+        );
         let Some((&mask, clipped)) = order.split_last() else {
             return;
         };
@@ -289,6 +285,55 @@ mod tests {
             });
         }
         app.engine.doc.shapes().map(|s| s.id).collect()
+    }
+
+    /// Three rectangles 20 mm wide. The first is 5 mm high, the others 20 mm, and it was brought
+    /// to the front after all three were drawn.
+    fn first_brought_to_front(app: &mut StencilApp) {
+        for height in [5.0, 20.0, 20.0] {
+            app.run_command(Command::ShapeAddRect {
+                x: 0.0,
+                y: 0.0,
+                width: 20.0,
+                height,
+            });
+        }
+        let ids: Vec<u64> = app.engine.doc.shapes().map(|s| s.id).collect();
+        app.run_command(Command::Document(
+            stencilcraft_engine::document::DocumentCommand::ShapesArrange {
+                ids: ids[..1].to_vec(),
+                order: stencilcraft_engine::document::ArrangeOrder::Front,
+            },
+        ));
+        app.set_selection(ids);
+    }
+
+    #[test]
+    fn the_shape_brought_to_the_front_is_the_clipping_mask() {
+        let mut app = StencilApp::new(None);
+        first_brought_to_front(&mut app);
+        app.make_clipping_mask();
+        assert_eq!(app.selected_shapes.len(), 2, "{}", app.status);
+        for id in app.selected_shapes.clone() {
+            let clip = &app.engine.doc.get_shape(id).expect("clip").path;
+            let height = stencilcraft_geom::Shape::bounding_box(clip).height();
+            assert!((height - 5.0).abs() < 0.01, "clipped to the mask: {height}");
+        }
+    }
+
+    #[test]
+    fn a_copied_selection_is_painted_in_stacking_order() {
+        let mut app = StencilApp::new(None);
+        first_brought_to_front(&mut app);
+        let svg = app.selection_svg().expect("an SVG");
+        let heights: Vec<f64> = svg
+            .split(" d=\"")
+            .skip(1)
+            .filter_map(|rest| kurbo::BezPath::from_svg(rest.split('"').next()?).ok())
+            .map(|path| stencilcraft_geom::Shape::bounding_box(&path).height())
+            .collect();
+        assert_eq!(heights.len(), 3, "{svg}");
+        assert!((heights[2] - 5.0).abs() < 0.01, "in front: {heights:?}");
     }
 
     #[test]

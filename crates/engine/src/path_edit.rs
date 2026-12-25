@@ -244,6 +244,118 @@ pub(crate) fn join(
     Ok(a)
 }
 
+/// Move the chosen (or nearest) ends of open contours `a` and `b` to their midpoint and fuse
+/// them into one corner node.
+pub(crate) fn average_and_join(
+    mut a: SubPath,
+    a_end: Option<PathEnd>,
+    mut b: SubPath,
+    b_end: Option<PathEnd>,
+) -> Result<SubPath, String> {
+    if a.closed || b.closed {
+        return Err("only open contours can be averaged and joined".to_string());
+    }
+    if a.anchors.is_empty() || b.anchors.is_empty() {
+        return Err("cannot join an empty contour".to_string());
+    }
+    let (near_a, near_b) = nearest_ends(&a, &b);
+    let (a_end, b_end) = (a_end.unwrap_or(near_a), b_end.unwrap_or(near_b));
+    if a_end == PathEnd::Start {
+        a.reverse();
+    }
+    if b_end == PathEnd::End {
+        b.reverse();
+    }
+    let (Some(last), Some(first)) = (a.anchors.last().copied(), b.anchors.first().copied()) else {
+        return Err("cannot join an empty contour".to_string());
+    };
+    let mid = last.p.midpoint(first.p);
+    let delta_a = mid - last.p;
+    let delta_b = mid - first.p;
+    b.anchors.remove(0);
+    if let Some(l) = a.anchors.last_mut() {
+        l.p = mid;
+        l.h_in += delta_a;
+        l.h_out = first.h_out + delta_b;
+        l.kind = AnchorKind::Corner;
+    }
+    a.anchors.extend(b.anchors);
+    Ok(a)
+}
+
+/// Move both ends of a single open contour to their midpoint and close the contour there.
+pub(crate) fn average_and_close(mut sp: SubPath) -> Result<SubPath, String> {
+    if sp.closed {
+        return Err("contour is already closed".to_string());
+    }
+    if sp.anchors.len() < 3 {
+        return Err("need at least three nodes to average and close one open contour".to_string());
+    }
+    let (Some(first), Some(last)) = (sp.anchors.first().copied(), sp.anchors.last().copied())
+    else {
+        return Err("cannot close an empty contour".to_string());
+    };
+    let mid = first.p.midpoint(last.p);
+    let delta_first = mid - first.p;
+    let delta_last = mid - last.p;
+    sp.anchors.pop();
+    if let Some(f) = sp.anchors.first_mut() {
+        f.p = mid;
+        f.h_out += delta_first;
+        f.h_in = last.h_in + delta_last;
+        f.kind = AnchorKind::Corner;
+    }
+    sp.closed = true;
+    Ok(sp)
+}
+
+/// Drop isolated move points and empty contours from a `BezPath`, returning the cleaned path
+/// and how many stray/empty contours were removed.
+pub(crate) fn clean_up_bezpath(path: &kurbo::BezPath) -> (kurbo::BezPath, usize) {
+    use kurbo::{BezPath, PathEl};
+
+    let mut cleaned = BezPath::new();
+    let mut current: Vec<PathEl> = Vec::new();
+    let mut has_segment = false;
+    let mut removed = 0usize;
+
+    let flush = |current: &mut Vec<PathEl>,
+                 has_segment: &mut bool,
+                 cleaned: &mut BezPath,
+                 removed: &mut usize| {
+        if current.is_empty() {
+            return;
+        }
+        if *has_segment {
+            for el in current.drain(..) {
+                cleaned.push(el);
+            }
+        } else {
+            current.clear();
+            *removed += 1;
+        }
+        *has_segment = false;
+    };
+
+    for &el in path.elements() {
+        match el {
+            PathEl::MoveTo(_) => {
+                flush(&mut current, &mut has_segment, &mut cleaned, &mut removed);
+                current.push(el);
+            }
+            PathEl::LineTo(_) | PathEl::QuadTo(_, _) | PathEl::CurveTo(_, _, _) => {
+                has_segment = true;
+                current.push(el);
+            }
+            PathEl::ClosePath => {
+                current.push(el);
+            }
+        }
+    }
+    flush(&mut current, &mut has_segment, &mut cleaned, &mut removed);
+    (cleaned, removed)
+}
+
 pub(crate) fn average(
     path: &mut PathData,
     nodes: &[NodeRef],
@@ -387,6 +499,35 @@ pub(crate) fn set_segment(
             anchor.kind = AnchorKind::Corner;
         }
     }
+    Ok(())
+}
+
+/// Reverse the direction (winding / traversal order) of every contour in `path`.
+pub(crate) fn reverse(path: &mut PathData) -> Result<(), String> {
+    if path.subpaths.is_empty() {
+        return Err("the shape has no contours to reverse".to_string());
+    }
+    for sp in &mut path.subpaths {
+        sp.reverse();
+    }
+    Ok(())
+}
+
+/// Cap input nodes before subdividing so repeated Add Anchor Points cannot exhaust memory.
+const MAX_ADD_ANCHOR_NODES: usize = 50_000;
+
+/// Insert a midpoint anchor on every segment of every contour in `path`.
+pub(crate) fn add_anchor_points(path: &mut PathData) -> Result<(), String> {
+    if path.subpaths.is_empty() {
+        return Err("the shape has no contours to subdivide".to_string());
+    }
+    let nodes: usize = path.subpaths.iter().map(|sp| sp.anchors.len()).sum();
+    if nodes > MAX_ADD_ANCHOR_NODES {
+        return Err(format!(
+            "the shape already has {nodes} nodes (limit {MAX_ADD_ANCHOR_NODES} before subdividing)"
+        ));
+    }
+    *path = vectorcraft_pathops::add_anchor_points(path);
     Ok(())
 }
 

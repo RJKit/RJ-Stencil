@@ -8,10 +8,10 @@ description = "PDF (vector cut/print sheet) export for StencilCraft documents"
 
 [dependencies]
 craft-pdf = { workspace = true }
-stencilcraft-layout = { workspace = true }
 kurbo = { workspace = true }
 thiserror = { workspace = true }
 stencilcraft-doc = { workspace = true }
+stencilcraft-raster = { workspace = true }
 craft-file-import = { workspace = true }
 
 [dev-dependencies]

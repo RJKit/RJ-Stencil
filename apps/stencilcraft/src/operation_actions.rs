@@ -48,6 +48,9 @@ impl StencilApp {
             self.selected_image = None;
             self.selected_images.clear();
         }
+        if !self.selected_shapes.is_empty() && self.selected_shapes != selected {
+            self.last_selection = self.selected_shapes.clone();
+        }
         self.selected_shape = selected.last().copied();
         self.selected_shapes = selected;
     }
