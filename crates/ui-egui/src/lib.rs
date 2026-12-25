@@ -171,30 +171,21 @@ impl LengthUnit {
             self.symbol()
         )
     }
-
-    fn index(self) -> u8 {
-        match self {
-            LengthUnit::Millimetres => 0,
-            LengthUnit::Centimetres => 1,
-            LengthUnit::Inches => 2,
-        }
-    }
 }
 
-static LENGTH_UNIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+thread_local! {
+    static LENGTH_UNIT: std::cell::Cell<LengthUnit> =
+        const { std::cell::Cell::new(LengthUnit::Millimetres) };
+}
 
 /// The unit lengths are shown in now.
 pub fn length_unit() -> LengthUnit {
-    match LENGTH_UNIT.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => LengthUnit::Centimetres,
-        2 => LengthUnit::Inches,
-        _ => LengthUnit::Millimetres,
-    }
+    LENGTH_UNIT.get()
 }
 
 /// Set the unit lengths are shown in (the app does this from its preferences each frame).
 pub fn set_length_unit(unit: LengthUnit) {
-    LENGTH_UNIT.store(unit.index(), std::sync::atomic::Ordering::Relaxed);
+    LENGTH_UNIT.set(unit);
 }
 
 /// Semantic canvas colours and overlay flags for a specific workspace theme.

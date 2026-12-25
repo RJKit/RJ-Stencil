@@ -135,6 +135,12 @@ Completed items should be marked here only when behavior is usable end-to-end.
   import` and `import.file`. A filled and edged area is cut once, and what the reader leaves
   out is reported. Not confirmed with the requester's own plot files. Unit test added;
   hosted validation pending.
+- 2026-12-22 — Page Setup keeps named media sizes (#340): My sizes saves the page's size
+  under a name, lists it in Media Size after the built-in sizes, renames and deletes it, and
+  imports and exports the list as a JSON file. Saved sizes live in the preferences, not the
+  document; a size is applied through `document.set-board`. Imports are capped in file size
+  and count and skip entries that are not a named size within the page limits. Measured by
+  unit tests and a headless panel test; the desktop window was not run.
 - 2026-12-22 — Tiled export no longer leaves geometry out silently (#334): tiling covers
   the page, so shapes that extend past it are on no sheet, and the desktop status line,
   `run --tile-sheet`, `tile-preview`, `tile.run` and `tile.preview` now warn with the number

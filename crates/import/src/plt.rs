@@ -2,10 +2,10 @@
 //! colour becomes a layer with its own cut operation. Plotter units (y up) become millimetres
 //! (y down) here and nowhere else.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use craft_plotter::hpgl::{self, UNITS_PER_MM, plot::Shape};
-use kurbo::{Affine, Shape as _};
+use kurbo::{Affine, PathSeg, Shape as _};
 use stencilcraft_doc::{Board, CutStyle, Document, Layer};
 
 use crate::{ImportError, ImportOptions, MAX_SHAPES, apply_vector_options, bad, ensure_operation};
@@ -44,41 +44,81 @@ fn pen_color(shape: &Shape) -> Option<[u8; 3]> {
         .or_else(|| shape.fill.map(|(rgb, _)| rgb))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SegKey {
+    Line([u64; 4]),
+    Quad([u64; 6]),
+    Cubic([u64; 8]),
+}
+
+fn canonical_bits(value: f64) -> Option<u64> {
+    if value.is_nan() {
+        None
+    } else if value == 0.0 {
+        Some(0.0_f64.to_bits())
+    } else {
+        Some(value.to_bits())
+    }
+}
+
+fn segments_key(path: &kurbo::BezPath) -> Option<Vec<SegKey>> {
+    path.segments()
+        .map(|seg| match seg {
+            PathSeg::Line(line) => Some(SegKey::Line([
+                canonical_bits(line.p0.x)?,
+                canonical_bits(line.p0.y)?,
+                canonical_bits(line.p1.x)?,
+                canonical_bits(line.p1.y)?,
+            ])),
+            PathSeg::Quad(quad) => Some(SegKey::Quad([
+                canonical_bits(quad.p0.x)?,
+                canonical_bits(quad.p0.y)?,
+                canonical_bits(quad.p1.x)?,
+                canonical_bits(quad.p1.y)?,
+                canonical_bits(quad.p2.x)?,
+                canonical_bits(quad.p2.y)?,
+            ])),
+            PathSeg::Cubic(cubic) => Some(SegKey::Cubic([
+                canonical_bits(cubic.p0.x)?,
+                canonical_bits(cubic.p0.y)?,
+                canonical_bits(cubic.p1.x)?,
+                canonical_bits(cubic.p1.y)?,
+                canonical_bits(cubic.p2.x)?,
+                canonical_bits(cubic.p2.y)?,
+                canonical_bits(cubic.p3.x)?,
+                canonical_bits(cubic.p3.y)?,
+            ])),
+        })
+        .collect()
+}
+
 /// A fill followed by its edge is one cut only when the pen and colour match.
 /// HP-GL's PC command can reassign a pen between the two commands.
 fn drop_edged_fills(shapes: &mut Vec<Shape>) {
-    // Equal outlines have equal bounds, so only those are compared.
-    let key = |shape: &Shape| {
-        let b = shape.path.bounding_box();
-        (
-            shape.pen,
-            pen_color(shape),
-            [b.x0, b.y0, b.x1, b.y1].map(f64::to_bits),
-        )
-    };
-    let mut edges = HashMap::<_, Vec<usize>>::new();
-    for (index, shape) in shapes.iter().enumerate() {
-        if shape.stroke.is_some() {
-            edges.entry(key(shape)).or_default().push(index);
-        }
+    if !shapes.iter().any(|shape| shape.stroke.is_none()) {
+        return;
     }
     // A filled outline may end in `ClosePath` where its edge ends in a line back to the start;
-    // `segments` reads both as the same lines.
-    let edged: Vec<bool> = shapes
-        .iter()
-        .map(|shape| {
-            shape.stroke.is_none()
-                && edges.get(&key(shape)).is_some_and(|found| {
-                    found.iter().any(|&index| {
-                        shapes
-                            .get(index)
-                            .is_some_and(|edge| edge.path.segments().eq(shape.path.segments()))
-                    })
-                })
-        })
-        .collect();
-    let mut edged = edged.into_iter();
-    shapes.retain(|_| !edged.next().unwrap_or(false));
+    // `segments` reads both as the same lines. Keying on canonical segment geometry avoids
+    // quadratic rescans when many shapes share identical bounding boxes.
+    let mut edges = HashSet::new();
+    for shape in shapes.iter() {
+        if shape.stroke.is_some()
+            && let Some(segments) = segments_key(&shape.path)
+        {
+            edges.insert((shape.pen, pen_color(shape), segments));
+        }
+    }
+    if edges.is_empty() {
+        return;
+    }
+    shapes.retain(|shape| {
+        if shape.stroke.is_some() {
+            return true;
+        }
+        segments_key(&shape.path)
+            .is_none_or(|segments| !edges.contains(&(shape.pen, pen_color(shape), segments)))
+    });
 }
 
 fn document(mut drawing: hpgl::Drawing, name: &str, options: &ImportOptions) -> Plot {
@@ -197,5 +237,47 @@ mod tests {
             .collect();
         colours.sort_unstable();
         assert_eq!(colours, ["#0000ff", "#ff0000"]);
+    }
+
+    #[test]
+    fn shared_bounds_fills_only_drop_exact_matching_edges() {
+        use std::fmt::Write as _;
+
+        // Hundreds of distinct polygons all spanning [0, 0]..[400, 400]: each `i` emits one
+        // filled-and-edged polygon (2 shapes -> collapses to 1) and one unedged fill with a
+        // different interior vertex (1 shape -> kept).
+        let mut plot = String::from("IN;SP1;");
+        let count = 250;
+        for i in 1..=count {
+            let _ = write!(plot, "PU0,0;PM0;PD400,0,400,400,{i},200,0,400;PM2;FP;EP;");
+            let _ = write!(plot, "PU0,0;PM0;PD400,0,400,400,{i},300,0,400;PM2;FP;");
+        }
+        let mut drawing = craft_plotter::hpgl::read::read(plot.as_bytes()).unwrap();
+        assert_eq!(drawing.shapes.len(), count * 3);
+        super::drop_edged_fills(&mut drawing.shapes);
+        assert_eq!(drawing.shapes.len(), count * 2);
+
+        let options = crate::ImportOptions {
+            join: false,
+            ..Default::default()
+        };
+        let doc = crate::import_bytes(plot.as_bytes(), "shared-bounds.plt", &options).unwrap();
+        assert_eq!(doc.shape_count(), count * 2);
+    }
+
+    #[test]
+    fn segments_key_normalizes_signed_zero_and_rejects_nan() {
+        let mut pos = kurbo::BezPath::new();
+        pos.move_to((0.0, 0.0));
+        pos.line_to((10.0, 0.0));
+        let mut neg = kurbo::BezPath::new();
+        neg.move_to((-0.0, 0.0));
+        neg.line_to((10.0, -0.0));
+        assert_eq!(super::segments_key(&pos), super::segments_key(&neg));
+
+        let mut nan = kurbo::BezPath::new();
+        nan.move_to((f64::NAN, 0.0));
+        nan.line_to((10.0, 0.0));
+        assert!(super::segments_key(&nan).is_none());
     }
 }

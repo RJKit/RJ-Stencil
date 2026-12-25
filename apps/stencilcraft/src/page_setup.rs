@@ -15,6 +15,7 @@ use stencilcraft_doc::PagePreset;
 use stencilcraft_engine::Command;
 use stencilcraft_engine::document::DocumentCommand;
 
+use crate::media_presets::{self, MediaPreset};
 use crate::panels::{labelled, number};
 use crate::{CanvasViewCommand, StencilApp};
 
@@ -35,6 +36,37 @@ pub const MEDIA_PRESETS: &[(PagePreset, &str)] = &[
     ),
     (PagePreset::Custom, "Custom"),
 ];
+
+/// The widths Page Setup accepts, millimetres.
+pub const PAGE_WIDTH_MM: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
+/// The heights Page Setup accepts, millimetres: a roll is far longer than it is wide.
+pub const PAGE_HEIGHT_MM: std::ops::RangeInclusive<f64> = 1.0..=100_000.0;
+
+/// An entry of the Media Size list: a built-in size, or one the user saved (its index in
+/// the preferences).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaChoice {
+    BuiltIn(PagePreset),
+    Saved(usize),
+}
+
+/// The Media Size list for `model`: the built-in sizes it offers except Custom, the sizes
+/// the user saved, then Custom.
+pub fn media_choices(model: &str, saved: &[MediaPreset]) -> Vec<(MediaChoice, String)> {
+    let built_in = |custom: bool| {
+        MEDIA_PRESETS
+            .iter()
+            .filter(move |(size, _)| (*size == PagePreset::Custom) == custom)
+            .filter(|(size, _)| media_preset_available(model, *size))
+            .map(|(size, label)| (MediaChoice::BuiltIn(*size), (*label).to_string()))
+    };
+    let saved = saved
+        .iter()
+        .enumerate()
+        .filter(|(_, preset)| media_presets::is_valid(preset))
+        .map(|(i, preset)| (MediaChoice::Saved(i), media_presets::label(preset)));
+    built_in(false).chain(saved).chain(built_in(true)).collect()
+}
 
 fn media_preset_available(model: &str, preset: PagePreset) -> bool {
     media_preset_available_for(crate::machine_catalog::caps(model), preset)
@@ -68,7 +100,7 @@ pub fn preset_for(width: f64, height: f64) -> PagePreset {
 }
 
 impl StencilApp {
-    fn set_board(&mut self, width: f64, height: f64) {
+    pub(crate) fn set_board(&mut self, width: f64, height: f64) {
         if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
             return;
         }
@@ -84,10 +116,12 @@ impl StencilApp {
             self.engine.doc.board.width_mm,
             self.engine.doc.board.height_mm,
         );
-        let mut preset = preset_for(width, height);
+        let mut preset = MediaChoice::BuiltIn(preset_for(width, height));
         // The preset the chooser shows before any edit: Custom when the machine does not offer
-        // the page's size.
+        // the page's size and no saved size matches it.
         let mut shown_preset = preset;
+        let mut my_sizes = self.media_presets.clone();
+        let mut my_sizes_action = None;
         let (mut w, mut h) = (width, height);
         let mut landscape = width > height;
         let mut turns = self.view.quarter_turns % 4;
@@ -146,13 +180,18 @@ impl StencilApp {
                                 .label("Constrain Media to Cutting Mat")
                                 .show(ui);
                         }
-                        let media_entries: Vec<_> = MEDIA_PRESETS
-                            .iter()
-                            .filter(|(size, _)| media_preset_available(model, *size))
-                            .map(|(choice, label)| Entry::new(*choice, *label))
+                        let choices = media_choices(model, &prefs.media_presets);
+                        let offered = choices.iter().any(|(choice, _)| *choice == preset);
+                        let media_entries: Vec<_> = choices
+                            .into_iter()
+                            .map(|(choice, label)| Entry::new(choice, label))
                             .collect();
-                        if !media_preset_available(model, preset) {
-                            preset = PagePreset::Custom;
+                        if !offered || preset == MediaChoice::BuiltIn(PagePreset::Custom) {
+                            preset = media_presets::matching(&prefs.media_presets, width, height)
+                                .map_or(
+                                    MediaChoice::BuiltIn(PagePreset::Custom),
+                                    MediaChoice::Saved,
+                                );
                         }
                         shown_preset = preset;
                         labelled(ui, "Media Size", |ui| {
@@ -167,7 +206,7 @@ impl StencilApp {
                                 "page-width",
                                 "Page width",
                                 &mut w,
-                                1.0..=10_000.0,
+                                PAGE_WIDTH_MM,
                                 "{n} mm",
                                 &numbers,
                             );
@@ -178,11 +217,13 @@ impl StencilApp {
                                 "page-height",
                                 "Page height",
                                 &mut h,
-                                1.0..=100_000.0,
+                                PAGE_HEIGHT_MM,
                                 "{n} mm",
                                 &numbers,
                             );
                         });
+                        my_sizes_action =
+                            media_presets::controls(ui, &prefs.media_presets, &mut my_sizes);
                         let _ = Segmented::new(
                             "Orientation",
                             Bind::bound(&mut landscape),
@@ -305,10 +346,17 @@ impl StencilApp {
         self.mat = mat;
         let constrain = prefs.constrain_media;
         let mut target = None;
+        let mut picked_saved = None;
         if preset != shown_preset {
-            if let Some((pw, ph)) = preset.size_mm() {
-                // Keep the page's current orientation.
-                target = Some(if landscape { (ph, pw) } else { (pw, ph) });
+            match preset {
+                MediaChoice::BuiltIn(built_in) => {
+                    if let Some((pw, ph)) = built_in.size_mm() {
+                        // Keep the page's current orientation.
+                        target = Some(if landscape { (ph, pw) } else { (pw, ph) });
+                    }
+                }
+                // A saved size is applied as it was saved, once the preferences are settled.
+                MediaChoice::Saved(index) => picked_saved = Some(index),
             }
         } else if (w - width).abs() > 1e-9 || (h - height).abs() > 1e-9 {
             target = Some((w, h));
@@ -341,6 +389,12 @@ impl StencilApp {
         }
         if model != model_before || mat != mat_before {
             self.remember_machine_prefs();
+        }
+        self.media_presets = my_sizes;
+        if let Some(index) = picked_saved {
+            self.apply_media_preset(index);
+        } else if let Some(action) = my_sizes_action {
+            self.run_media_preset_action(action);
         }
         let tolerance_changed =
             tolerance.is_finite() && (tolerance - snap.tolerance_mm).abs() > 1e-9;
