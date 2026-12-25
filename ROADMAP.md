@@ -135,6 +135,10 @@ Completed items should be marked here only when behavior is usable end-to-end.
   import` and `import.file`. A filled and edged area is cut once, and what the reader leaves
   out is reported. Not confirmed with the requester's own plot files. Unit test added;
   hosted validation pending.
+- 2026-12-22 — Send › Save plot data… (#344) writes the encoded job to a file for a
+  plotter that cuts from a storage device, through the same encoder and limits as sending.
+  `hardware.cut` no longer refuses a machine whose force or speed is set on its panel: the
+  value is left out of the stream. Measured by unit tests; not tried on a plotter.
 - 2026-12-22 — Mail merge (#339): the document is a template whose live text holds
   `{column}` placeholders, and `text.mail-merge` makes one filled copy per CSV data row in a
   grid, as one undo step, reporting placeholders with no column and columns nothing uses.

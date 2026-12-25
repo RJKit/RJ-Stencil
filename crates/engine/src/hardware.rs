@@ -150,6 +150,74 @@ fn execute(
     let HardwareCommand::Cut {
         model,
         location,
+        bluetooth,
+        send,
+        packet_bytes,
+        ..
+    } = command
+    else {
+        return devices();
+    };
+    let (caps, job, program) = cut_program(doc, command)?;
+    // The address and the model are checked in a dry run too; only a send connects.
+    let network = machine::network_address(location)?;
+    if network.is_some() && bluetooth.is_some() {
+        return Err(machine::MachineError::Config(
+            "Give a network address or a Bluetooth target, not both".into(),
+        ));
+    }
+    if network.is_some() && !machine::network_capable(caps) {
+        return Err(machine::MachineError::Config(
+            "Network sends are for GP-GL, HP-GL and DMPL plotters".into(),
+        ));
+    }
+    if !send {
+        let mut reply =
+            serde_json::json!({"model":model,"bytes":program.to_stream().len(),"sent":false});
+        note_not_sent(caps, &mut reply);
+        return Ok(reply);
+    }
+    if let Some(address) = network {
+        send_network(caps, address, &job, cancel)
+    } else if let Some(target) = bluetooth {
+        send_bluetooth(caps, target, &job, cancel)
+    } else {
+        send_usb(
+            caps,
+            location,
+            &job,
+            packet_bytes.unwrap_or(machine::AUTO_PACKET_BYTES),
+            cancel,
+        )
+    }
+}
+
+/// The byte stream the cutter would receive for a `hardware.cut` command, built with the
+/// same checks and limits as sending it. Touches no hardware: the caller writes it to a
+/// file for a plotter that cuts from storage.
+pub fn plot_data(
+    doc: &stencilcraft_doc::Document,
+    command: &HardwareCommand,
+) -> Result<Vec<u8>, EngineError> {
+    cut_program(doc, command)
+        .map(|(_, _, program)| program.to_stream())
+        .map_err(|e| EngineError::Invalid(e.to_string()))
+}
+
+/// Validate a cut command against the model's limits and encode its program.
+fn cut_program(
+    doc: &stencilcraft_doc::Document,
+    command: &HardwareCommand,
+) -> Result<
+    (
+        &'static machine::Capabilities,
+        machine::CutJob,
+        machine::CutProgram,
+    ),
+    machine::MachineError,
+> {
+    let HardwareCommand::Cut {
+        model,
         mat,
         force,
         speed,
@@ -159,18 +227,18 @@ fn execute(
         holder,
         passes,
         mirror,
-        bluetooth,
-        send,
         order,
         interior_first,
         overcut_mm,
         weld,
         track_enhancing,
-        packet_bytes,
         clip_inset_mm,
+        ..
     } = command
     else {
-        return devices();
+        return Err(machine::MachineError::Config(
+            "Only a cut command has plot data".into(),
+        ));
     };
     let order = match order.as_deref() {
         None => machine::CutOrder::default(),
@@ -284,37 +352,7 @@ fn execute(
         ..Default::default()
     };
     let program = machine::dry_run(caps, &job)?;
-    // The address and the model are checked in a dry run too; only a send connects.
-    let network = machine::network_address(location)?;
-    if network.is_some() && bluetooth.is_some() {
-        return Err(machine::MachineError::Config(
-            "Give a network address or a Bluetooth target, not both".into(),
-        ));
-    }
-    if network.is_some() && !machine::network_capable(caps) {
-        return Err(machine::MachineError::Config(
-            "Network sends are for GP-GL, HP-GL and DMPL plotters".into(),
-        ));
-    }
-    if !send {
-        let mut reply =
-            serde_json::json!({"model":model,"bytes":program.to_stream().len(),"sent":false});
-        note_not_sent(caps, &mut reply);
-        return Ok(reply);
-    }
-    if let Some(address) = network {
-        send_network(caps, address, &job, cancel)
-    } else if let Some(target) = bluetooth {
-        send_bluetooth(caps, target, &job, cancel)
-    } else {
-        send_usb(
-            caps,
-            location,
-            &job,
-            packet_bytes.unwrap_or(machine::AUTO_PACKET_BYTES),
-            cancel,
-        )
-    }
+    Ok((caps, job, program))
 }
 
 /// Send `job` to the plotter at `address` (`HOST:PORT`). The driver gives up after five

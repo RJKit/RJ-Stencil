@@ -2364,9 +2364,22 @@ fn run_cut_rows(
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(i18n::t("Cancelled before sending any jobs."));
     }
+    let mut sent = 0usize;
     while let Some(result) = rows.next() {
-        let mut effect = result?;
+        let mut effect = match result {
+            Ok(effect) => effect,
+            Err(error) if sent > 0 => {
+                return Err(i18n::fill(
+                    "{count} row(s) already sent. Check the cutter before retrying. {error}",
+                    &[("count", &sent.to_string()), ("error", &error)],
+                ));
+            }
+            Err(error) => return Err(error),
+        };
         if let Effect::Hardware(value) = &mut effect {
+            if value["sent"].as_bool() == Some(true) {
+                sent += 1;
+            }
             let unconfirmed = value["finished"].as_bool() == Some(false);
             let cancelled = rows.len() > 0 && cancel.load(std::sync::atomic::Ordering::Relaxed);
             if unconfirmed || cancelled {
@@ -8063,6 +8076,14 @@ impl StencilApp {
                 summary.push("Legacy preview: action, tool, holder, passes and mirror are not reflected. Use Validate USB cut for the selected settings.".into());
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if Button::new(i18n::t("Save plot data…"))
+            .id_salt("send-save-plot-data")
+            .show(ui)
+            .clicked()
+        {
+            self.save_plot_data();
+        }
         self.send_advanced_ui(ui);
         self.send_queue_ui(ui);
         self.custom_materials_ui(ui);
@@ -11584,6 +11605,21 @@ mod tests {
         app.import_image(clear_path);
         assert_eq!(shapes(&app), 1, "off: only placed");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn row_failure_reports_prior_sends_but_not_dry_runs() {
+        for sent in [false, true] {
+            let rows = [
+                Ok(stencilcraft_engine::Effect::Hardware(
+                    serde_json::json!({"sent":sent}),
+                )),
+                Err("disconnected".to_owned()),
+            ];
+            let error = super::run_cut_rows(&Default::default(), rows.into_iter()).unwrap_err();
+            assert!(error.contains("disconnected"));
+            assert_eq!(error.contains("1 row(s) already sent"), sent);
+        }
     }
 
     #[test]
