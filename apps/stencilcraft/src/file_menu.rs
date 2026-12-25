@@ -1,4 +1,5 @@
-//! File-menu actions beyond open/save: import of the other vector formats (DXF, PDF, AI/EPS),
+//! File-menu actions beyond open/save: import of the other vector formats (DXF, CDR/CMX, HP-GL, PDF,
+//! AI/EPS),
 //! export to PDF/PNG/JPEG, Save Selection As and Close Tab.
 
 use crate::StencilApp;
@@ -7,6 +8,8 @@ use crate::StencilApp;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportKind {
     Dxf,
+    Cdr,
+    HpGl,
     Pdf,
     AiEps,
 }
@@ -15,6 +18,8 @@ impl ImportKind {
     fn filter(self) -> (&'static str, &'static [&'static str]) {
         match self {
             Self::Dxf => ("DXF", &["dxf"]),
+            Self::Cdr => ("CDR / CMX", &["cdr", "cdt", "cmx"]),
+            Self::HpGl => ("PLT / HP-GL", &["plt", "hpgl"]),
             Self::Pdf => ("PDF", &["pdf"]),
             Self::AiEps => ("Illustrator or EPS", &["ai", "eps", "ps"]),
         }
@@ -264,7 +269,7 @@ impl StencilApp {
                 self.reset_geo_state();
                 self.view_initialized = false;
                 self.last_board = None;
-                self.status = format!("reverted {path}");
+                self.status = crate::with_warnings(format!("reverted {path}"), &opened.warnings);
             }
             Err(error) => self.status = format!("revert: {error}"),
         }

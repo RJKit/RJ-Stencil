@@ -415,3 +415,52 @@ fn the_command_and_its_report_have_the_documented_json_form() {
     assert!(report["unmatched_placeholders"].is_array());
     assert!(report["unused_columns"].is_array());
 }
+
+#[test]
+fn read_csv_file_enforces_size_limit_without_full_read() {
+    let dir = std::env::temp_dir().join(format!("sc-mail-merge-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok_path = dir.join("small.csv");
+    std::fs::write(&ok_path, "name\nAda\n").unwrap();
+    assert_eq!(read_csv_file(&ok_path).unwrap(), "name\nAda\n");
+
+    let big_path = dir.join("huge.csv");
+    std::fs::write(&big_path, vec![b'a'; MAX_CSV_BYTES + 16]).unwrap();
+    let err = read_csv_file(&big_path).unwrap_err().to_string();
+    assert!(err.contains("larger than"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn locked_text_is_refused_only_when_some_row_changes_its_text() {
+    let (mut engine, _) = badge();
+    let tag = add_text(&mut engine, "{tag}", 14.0, 44.0);
+    engine
+        .run(Command::ShapesSetLocked {
+            ids: vec![tag],
+            locked: true,
+        })
+        .unwrap();
+
+    // Every row preserves "{tag}" literally: locked text does not change, so merge succeeds.
+    let report = merge(
+        &mut engine,
+        "name,seat,tag\nAda,A1,{tag}\nGrace,B2,{tag}\n",
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.rows, 2);
+    assert!(texts(&engine, &report.ids).contains(&"{tag}".to_string()));
+
+    // Undo and try again where row 2 changes the locked text: refused atomically.
+    engine.run(Command::Undo).unwrap();
+    let before = engine.doc.clone();
+    let err = merge(
+        &mut engine,
+        "name,seat,tag\nAda,A1,{tag}\nGrace,B2,VIP\n",
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("locked"), "{err}");
+    assert_eq!(engine.doc, before);
+}

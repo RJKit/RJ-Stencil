@@ -125,7 +125,7 @@ impl StencilApp {
         self.open_path = None;
         self.view_initialized = false;
         self.last_board = None;
-        self.kerf_preview_cache = None;
+        self.clear_kerf_preview_state();
         self.gcode_preview_cache = Default::default();
         self.status = format!("opened {what}");
         true

@@ -86,6 +86,25 @@ pub fn csv_text(bytes: &[u8]) -> Result<String, EngineError> {
     Ok(craft_csv::decode_text(bytes))
 }
 
+/// Reads a CSV file bounded to [`MAX_CSV_BYTES`] (+ 1 byte to detect overflow) and decodes it
+/// as text, refusing oversized files without reading them wholly into memory.
+pub fn read_csv_file(path: &std::path::Path) -> Result<String, EngineError> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)
+        .map_err(|e| invalid(NAME, format!("could not read {}: {e}", path.display())))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CSV_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| invalid(NAME, format!("could not read {}: {e}", path.display())))?;
+    if bytes.len() > MAX_CSV_BYTES {
+        return Err(invalid(
+            NAME,
+            format!("the CSV is larger than the {MAX_CSV_BYTES} byte limit"),
+        ));
+    }
+    csv_text(&bytes)
+}
+
 fn too_large(len: usize) -> EngineError {
     invalid(
         NAME,
@@ -358,12 +377,10 @@ pub(super) fn run(engine: &mut Engine, merge: MailMerge) -> Result<Effect, Engin
         let mut fill = None;
         if let Some(text) = shape.text.as_deref() {
             let pieces = pieces(&text.text);
-            let mut matched = false;
             for piece in &pieces {
                 let Piece::Field(name) = piece else { continue };
                 match table.column(name) {
                     Some(column) => {
-                        matched = true;
                         if let Some(flag) = used.get_mut(column) {
                             *flag = true;
                         }
@@ -376,12 +393,12 @@ pub(super) fn run(engine: &mut Engine, merge: MailMerge) -> Result<Effect, Engin
                     }
                 }
             }
-            // An escaped brace alone also changes the text.
-            let changes = matched
-                || table
-                    .rows
-                    .first()
-                    .is_some_and(|row| filled(&pieces, &table, row) != text.text);
+            // Check whether any row actually changes the text (from a matched placeholder or
+            // escaped braces) before rejecting a locked shape or re-laying out unchanged text.
+            let changes = table
+                .rows
+                .iter()
+                .any(|row| filled(&pieces, &table, row) != text.text);
             if changes {
                 if engine.doc.shape_locked(shape.id) {
                     return Err(invalid(

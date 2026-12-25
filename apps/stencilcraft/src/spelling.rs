@@ -127,6 +127,96 @@ impl StencilApp {
         }
     }
 
+    /// Remove `word` from the person's custom dictionary.
+    pub fn spelling_remove(&mut self, word: &str) {
+        let before = self.prefs.spelling_words.len();
+        self.prefs.spelling_words.retain(|w| w != word);
+        if self.prefs.spelling_words.len() != before {
+            self.save_prefs();
+        }
+    }
+
+    /// Edit › Edit Custom Dictionary…: view, add and remove learned spelling words.
+    pub fn custom_dictionary_dialog(&mut self, ui: &mut egui::Ui) {
+        use craft_ui::contract::{Bind, Props as _, Scroll, Show as _, ShowContainer as _};
+        use craft_ui::dialog::Dialog;
+        use craft_ui::display::Text;
+        use craft_ui::layout_components::{Row, Stack};
+        use craft_ui::sections::{DialogRole, FooterButton};
+        use craft_ui::text::TextField;
+        if !self.custom_dictionary_open {
+            return;
+        }
+        let mut open = true;
+        let mut draft = self.custom_dictionary_draft.clone();
+        let mut add_word = false;
+        let mut remove_word: Option<String> = None;
+        let words = self.prefs.spelling_words.clone();
+        let shown = Dialog::new(crate::i18n::t("Custom Dictionary"))
+            .id_salt("custom-dictionary-dialog")
+            .opened(Bind::bound(&mut open))
+            .buttons([FooterButton::new(
+                crate::i18n::t("Close"),
+                DialogRole::Cancel,
+            )])
+            .show(ui, |ui, _| {
+                Row::new().show(ui, |ui, _| {
+                    let edit = TextField::new(
+                        crate::i18n::t("Word"),
+                        Bind::bound(&mut draft),
+                    )
+                    .id_salt("custom-dictionary-word")
+                    .show(ui);
+                    if draft.chars().count() > 80 {
+                        draft = draft.chars().take(80).collect();
+                    }
+                    let trimmed = draft.trim();
+                    let can_add = !trimmed.is_empty()
+                        && !words.iter().any(|w| w.eq_ignore_ascii_case(trimmed));
+                    if crate::panels::button(ui, &crate::i18n::t("Add"), can_add)
+                        || (edit.events.committed().is_some() && can_add)
+                    {
+                        add_word = true;
+                    }
+                });
+                let env = craft_ui::runtime::env::Env::of(ui);
+                let height = craft_ui::style::StyleCx::of_env(ui.ctx(), &env).button_height();
+                Stack::new()
+                    .scroll(Scroll::vertical())
+                    .room_height(height * 8.0)
+                    .show(ui, |ui, _| {
+                        if words.is_empty() {
+                            crate::panels::hint(
+                                ui,
+                                &crate::i18n::t("No custom words yet. Add words above to ignore them during spell check."),
+                            );
+                        }
+                        for word in &words {
+                            Row::new().show(ui, |ui, _| {
+                                let _ = Text::new(word.clone()).show(ui);
+                                if crate::panels::button(ui, &crate::i18n::t("Remove"), true) {
+                                    remove_word = Some(word.clone());
+                                }
+                            });
+                        }
+                    });
+            });
+        self.custom_dictionary_draft = draft;
+        if add_word {
+            let word = self.custom_dictionary_draft.trim().to_string();
+            if !word.is_empty() {
+                self.spelling_add(&word);
+                self.custom_dictionary_draft.clear();
+            }
+        }
+        if let Some(word) = remove_word {
+            self.spelling_remove(&word);
+        }
+        if !open || shown.output.closed.is_some() || shown.output.picked.is_some() {
+            self.custom_dictionary_open = false;
+        }
+    }
+
     /// Run one of the dialog's buttons on the document.
     pub fn spelling_action(&mut self, action: SpellingAction) {
         match action {
@@ -243,5 +333,41 @@ mod tests {
         );
         app.spelling_add("Stencilcrafty");
         assert!(app.find_misspellings(true, &[]).is_empty());
+        app.spelling_remove("Stencilcrafty");
+        assert_eq!(app.find_misspellings(true, &[]).len(), 1);
+    }
+
+    #[test]
+    fn custom_dictionary_dialog_opens_and_closes() {
+        use crate::ui_e2e::settle;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+
+        let mut app = StencilApp::new(None);
+        app.prefs.spelling_words = vec!["Kerf".to_string()];
+        app.handle_menu_action(crate::TopMenuAction::EditCustomDictionary);
+        assert!(app.custom_dictionary_open);
+        assert!(app.modal_open());
+
+        let mut h = Harness::builder()
+            .with_step_dt(0.05)
+            .with_max_steps(crate::ui_e2e::MAX_SETTLE_STEPS)
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx).expect("install runtime");
+            })
+            .build_ui_state(
+                |ui, app: &mut StencilApp| app.custom_dictionary_dialog(ui),
+                app,
+            );
+        settle(&mut h);
+        let dialog = h.get_by_role_and_label(egui::accesskit::Role::Dialog, "Custom Dictionary");
+        assert!(dialog.rect().width() > 0.0);
+        let close = dialog
+            .get_all_by_label("Close")
+            .last()
+            .expect("Close button");
+        close.click();
+        settle(&mut h);
+        assert!(!h.state().custom_dictionary_open);
     }
 }

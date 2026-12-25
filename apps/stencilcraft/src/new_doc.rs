@@ -42,8 +42,7 @@ fn mark_starter_available(model: &str) -> bool {
         })
 }
 
-/// Greatest kerf the dialog sets, millimetres (the options bar's range).
-const MAX_KERF_MM: f64 = 2.0;
+use crate::panels::MAX_KERF_MM;
 
 /// The small drawing on a card, painted in code (no artwork files).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

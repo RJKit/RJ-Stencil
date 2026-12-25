@@ -18,6 +18,19 @@ pub fn caps(id: &str) -> Option<&'static Capabilities> {
     DeviceRegistry::builtin().by_id(id)
 }
 
+/// Why the selected machine cannot use an operation's focus offset, or `None` when it can.
+///
+/// Focus moves the head in Z, and no catalog profile declares a Z axis: an undocumented
+/// capability is refused, never guessed. When `Capabilities` gains that axis, this is the one
+/// place to read it.
+pub fn focus_unsupported(id: &str) -> Option<String> {
+    Some(if caps(id).is_some() {
+        i18n::t("The current machine does not support this setting.")
+    } else {
+        i18n::t("No machine is selected, so this setting has no effect.")
+    })
+}
+
 pub fn entries() -> Vec<Entry<&'static str>> {
     std::iter::once(Entry::new(DESIGN_ONLY, i18n::t("Design only")))
         .chain(
@@ -197,6 +210,7 @@ pub fn prep_controls(
 pub fn command_supported(command: &stencilcraft_engine::HardwareCommand) -> bool {
     let stencilcraft_engine::HardwareCommand::Cut {
         model,
+        location,
         bluetooth,
         send: true,
         ..
@@ -204,6 +218,10 @@ pub fn command_supported(command: &stencilcraft_engine::HardwareCommand) -> bool
     else {
         return true;
     };
+    // The engine reports a badly written address itself.
+    if location.trim().starts_with("tcp:") {
+        return caps(model).is_some_and(crate::send_network::network_capable);
+    }
     let mode = bluetooth.as_ref().map_or(MakeConnection::Usb, |bt| {
         if bt.ble {
             MakeConnection::BluetoothLe
@@ -367,6 +385,8 @@ impl StencilApp {
             "Design only. Choose a machine for its preparation settings."
         } else if gcode {
             "File export only in Make. Export G-code for your machine controller."
+        } else if profile.is_some_and(crate::send_network::network_capable) {
+            "No USB or Bluetooth connection here. Export SVG or DXF, or send over the network below."
         } else {
             "File export only in Make. Export SVG or DXF for your machine software."
         };

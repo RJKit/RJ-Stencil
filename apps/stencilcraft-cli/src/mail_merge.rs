@@ -1,6 +1,6 @@
 //! `mail-merge`: fill a template document from a CSV file (`text.mail-merge`).
 
-use stencilcraft_engine::text::mail_merge::{MailMerge, csv_text};
+use stencilcraft_engine::text::mail_merge::{MailMerge, read_csv_file};
 use stencilcraft_engine::{Command, Effect, Engine};
 
 pub const USAGE: &str = "usage: stencilcraft-cli mail-merge --in TEMPLATE --csv DATA.csv --out FILE.stencilcraft [--columns N] [--gap MM]\n      One filled copy of the template per CSV data row, in a grid. A placeholder is\n      {column name} in live text; {{ and }} are literal braces. --columns is the copies\n      per grid row (default: as many as fit across the board), --gap the space between\n      copies in mm (default 5).";
@@ -51,8 +51,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
     let output = output.ok_or("mail-merge: --out FILE.stencilcraft is required")?;
 
     let mut engine = Engine::new(crate::load_document(&input)?);
-    let bytes = std::fs::read(&csv).map_err(|e| format!("{csv}: could not read: {e}"))?;
-    let text = csv_text(&bytes).map_err(|e| format!("{csv}: {e}"))?;
+    let text = read_csv_file(std::path::Path::new(&csv)).map_err(|e| format!("{csv}: {e}"))?;
     let mut params = serde_json::json!({ "csv": text });
     if let Some(columns) = columns {
         params["columns"] = columns.into();

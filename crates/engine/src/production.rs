@@ -5,7 +5,7 @@
 //! Edits change `Engine::doc` directly and are undone through the engine's document snapshots;
 //! queries change nothing. Geometry runs in millimetres through VectorCraft's path operations.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kurbo::BezPath;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use stencilcraft_doc::{
 use stencilcraft_layout as layout;
 use vectorcraft_geom::{FillRule, PathData};
 
-use crate::document::{add_members, ensure_operation, op_add_members};
+use crate::document::{add_members, back_to_front, ensure_operation, op_add_members};
 use crate::{Effect, EngineError};
 
 const MAX_IDS: usize = 10_000;
@@ -53,7 +53,7 @@ pub enum ProductionCommand {
     /// separate region its own shape. The two originals are removed.
     #[serde(rename = "shapes.slice")]
     Slice { a: u64, b: u64 },
-    /// Join shapes into one outline for good (the first shape in document order keeps its id).
+    /// Join shapes into one outline for good (the back-most shape keeps its id).
     #[serde(rename = "shapes.weld")]
     Weld { ids: Vec<u64> },
     /// Keep shapes in their arrangement on one mat and cut them together.
@@ -480,7 +480,7 @@ pub(crate) fn execute(
     }
 }
 
-/// Unique, existing ids (at least `min`), in document order.
+/// Unique, existing ids (at least `min`), from back to front.
 fn checked(doc: &Document, ids: &[u64], name: &str, min: usize) -> Result<Vec<u64>, EngineError> {
     let set: BTreeSet<u64> = ids.iter().copied().collect();
     if set.len() != ids.len() || ids.len() < min || ids.len() > MAX_IDS {
@@ -495,11 +495,7 @@ fn checked(doc: &Document, ids: &[u64], name: &str, min: usize) -> Result<Vec<u6
     if let Some(missing) = ids.iter().find(|id| doc.get_shape(**id).is_none()) {
         return bad(name, format!("no shape has id {missing}"));
     }
-    Ok(doc
-        .shapes()
-        .filter(|s| set.contains(&s.id))
-        .map(|s| s.id)
-        .collect())
+    Ok(back_to_front(doc, set))
 }
 
 /// Where taken shapes were, so what replaces them lands in the same place: the first one's layer
@@ -520,9 +516,14 @@ fn ops_of(doc: &Document, id: u64) -> Vec<u64> {
 }
 
 /// Removes the shapes and every layer and operation membership of them (an operation member that
-/// is not a shape makes the document invalid), returning where the first one was plus the shapes.
+/// is not a shape makes the document invalid), returning where the first one was plus the shapes
+/// from back to front.
 fn take(doc: &mut Document, ids: &[u64]) -> Result<(At, Vec<Shape>), EngineError> {
     let id_set: BTreeSet<u64> = ids.iter().copied().collect();
+    let ordered = back_to_front(doc, ids.iter().copied());
+    // The back-most shape is the one the result takes its style from, so its operations too.
+    let ops = ordered.first().map_or_else(Vec::new, |id| ops_of(doc, *id));
+    let order: BTreeMap<u64, usize> = ordered.into_iter().zip(0..).collect();
     let mut layer_at = None;
     for (li, layer) in doc.layers.iter_mut().enumerate() {
         if layer.members.iter().any(|m| id_set.contains(m)) {
@@ -531,7 +532,6 @@ fn take(doc: &mut Document, ids: &[u64]) -> Result<(At, Vec<Shape>), EngineError
         layer.members.retain(|m| !id_set.contains(m));
     }
     let shape_at = doc.shapes.iter().position(|s| id_set.contains(&s.id));
-    let ops = shape_at.map_or_else(Vec::new, |i| ops_of(doc, doc.shapes[i].id));
     for op in doc.operations.iter_mut() {
         op.members.retain(|m| !id_set.contains(m));
     }
@@ -544,6 +544,7 @@ fn take(doc: &mut Document, ids: &[u64]) -> Result<(At, Vec<Shape>), EngineError
             i += 1;
         }
     }
+    taken.sort_by_key(|s| order.get(&s.id).copied());
     match (layer_at, shape_at) {
         (Some(layer), Some(index)) => Ok((At { layer, index, ops }, taken)),
         _ => Err(EngineError::Internal(
@@ -713,7 +714,7 @@ fn slice(doc: &mut Document, a: u64, b: u64) -> Result<Effect, EngineError> {
     if both.elements().is_empty() {
         return bad(name, format!("shapes {a} and {b} do not overlap"));
     }
-    // The overlap takes the colour of the shape on top (the later one in document order).
+    // The overlap takes the colour of the shape on top.
     let top = if ids.last() == Some(&a) { &sa } else { &sb };
     let pieces = [
         (

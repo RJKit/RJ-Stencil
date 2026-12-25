@@ -379,8 +379,7 @@ pub fn export_tile_preview(
         let col = index % columns;
         let row = index / columns;
         let x = gap + col as f64 * (cell_w + gap);
-        let y = gap + (rows - 1 - row) as f64 * (cell_h + gap);
-        let cell_height = piece.board.height_mm * options.scale;
+        let y = gap + row as f64 * (cell_h + gap);
         let children = vec![
             SvgElement::Text {
                 attributes: vec![SvgAttribute::text("class", "preview-label")],
@@ -399,14 +398,14 @@ pub fn export_tile_preview(
                 x,
                 y,
                 width: piece.board.width_mm * options.scale,
-                height: cell_height,
+                height: piece.board.height_mm * options.scale,
             },
             SvgElement::Group {
                 attributes: vec![SvgAttribute::translate_scale_fixed(
                     x,
-                    y + cell_height,
+                    y,
                     options.scale,
-                    -options.scale,
+                    options.scale,
                 )],
                 children: document_elements(piece, true, false, false),
             },
@@ -1348,10 +1347,9 @@ mod tests {
         // Outlines, not fills: the whole point of the preview is to show the detail.
         assert!(svg.contains(".preview-frame { fill: none;"), "{svg}");
         assert!(svg.contains(".stencilcraft-cut { fill: none;"), "{svg}");
-        // Content is flipped into the page's y-down space and anchored to the cell's
-        // bottom edge: 6 mm gap + 40 mm cell = 46 mm.
+        // A sheet is y down like the page, so it is only moved and scaled.
         assert!(
-            svg.contains("translate(6.000 46.000) scale(0.5000 -0.5000)"),
+            svg.contains("translate(6.000 6.000) scale(0.5000 0.5000)"),
             "{svg}"
         );
         assert!(svg.contains("data-sheet=\"1\""), "{svg}");
@@ -1373,13 +1371,13 @@ mod tests {
         .unwrap();
         assert!(svg.contains(">sheet 1 of 2 · 60×80 mm</text>"), "{svg}");
         assert!(svg.contains(">sheet 2 of 2 · 60×80 mm</text>"), "{svg}");
-        // Column-major tiling stacks the first sheet at the bottom of the page.
+        // The first sheet is the top of the page, so it is on top here as well.
         let first = svg.find("data-sheet=\"0\"").unwrap();
         let second = svg.find("data-sheet=\"1\"").unwrap();
         let first_y = &svg[first..second];
         assert!(
-            first_y.contains("y=\"52.000\""),
-            "sheet 0 should sit below sheet 1: {svg}"
+            first_y.contains("y=\"6.000\""),
+            "sheet 0 should sit above sheet 1: {svg}"
         );
     }
 

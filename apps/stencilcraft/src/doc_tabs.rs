@@ -181,7 +181,7 @@ impl StencilApp {
         self.op_rename_open = false;
         self.pending_profile_link = None;
         self.operation_highlight = None;
-        self.kerf_preview_cache = None;
+        self.clear_kerf_preview_state();
         self.gcode_preview_cache = Default::default();
         self.snap_lines.clear();
     }

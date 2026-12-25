@@ -1,6 +1,6 @@
 //! File › Mail Merge…: pick a CSV file and fill the document from it (`text.mail-merge`).
 
-use stencilcraft_engine::text::mail_merge::{MailMerge, MailMergeReport, csv_text};
+use stencilcraft_engine::text::mail_merge::{MailMerge, MailMergeReport, read_csv_file};
 use stencilcraft_engine::{Command, Effect};
 
 use crate::{StencilApp, i18n};
@@ -21,9 +21,8 @@ impl StencilApp {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        let merge = std::fs::read(&path)
+        let merge = read_csv_file(&path)
             .map_err(|error| error.to_string())
-            .and_then(|bytes| csv_text(&bytes).map_err(|error| error.to_string()))
             .and_then(|csv| {
                 // The command's own defaults: as many copies to a row as fit the board.
                 serde_json::from_value::<MailMerge>(serde_json::json!({ "csv": csv }))

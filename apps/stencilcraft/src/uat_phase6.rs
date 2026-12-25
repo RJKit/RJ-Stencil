@@ -126,6 +126,40 @@ fn uat03_a_strategy_round_trip_keeps_both_blocks() {
     assert!(op.members.is_empty(), "no member was dropped or added");
 }
 
+/// No catalog machine has a focus axis: the field shows the stored value, says why it is off,
+/// and leaves both the value and its neighbours alone.
+#[test]
+fn focus_is_disabled_with_a_reason_when_the_machine_cannot_apply_it() {
+    use eframe::egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+    for model in [crate::machine_catalog::DESIGN_ONLY, "grbl-laser"] {
+        let mut h = boot_path("phase6/raster-missing-image.stencilcraft");
+        h.state_mut().send.model = model;
+        h.state_mut().engine.doc.operations[0].settings.focus_mm = -2.0;
+        click(&mut h, "Operation settings no image");
+        let focus = h.get_by_role_and_label(Role::SpinButton, "Focus");
+        assert!(focus.accesskit_node().is_disabled(), "{model}");
+        let power = h.get_by_role_and_label(Role::SpinButton, "Power");
+        assert!(!power.accesskit_node().is_disabled(), "{model}");
+        power.set_value_accesskit(40.0);
+        h.run_steps(5);
+        let settings = &h.state().engine.doc.operations[0].settings;
+        assert_eq!(settings.power, 40.0, "{model}");
+        assert_eq!(
+            settings.focus_mm, -2.0,
+            "{model}: the stored focus survives"
+        );
+        let why = crate::machine_catalog::focus_unsupported(model).expect("unsupported");
+        assert!(
+            h.query_all_by_label("(i)").any(|node| node
+                .accesskit_node()
+                .description()
+                .is_some_and(|text| text.contains(&why))),
+            "{model}: the marker explains the disabled field"
+        );
+    }
+}
+
 #[test]
 fn uat04_cross_hatch_has_two_families_and_the_shallow_strip_one_line() {
     let mut cross = boot_path("phase6/sweep-crosshatch.stencilcraft");
