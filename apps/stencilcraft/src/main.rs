@@ -1440,7 +1440,7 @@ fn machine_paths(doc: &stencilcraft_doc::Document) -> Vec<Vec<(f64, f64)>> {
 fn print_usage() {
     println!("stencilcraft — desktop app");
     println!(
-        "usage: stencilcraft [--control PORT] [FILE.{}]",
+        "usage: stencilcraft [--control PORT [--control-token TOKEN | --control-token-file PATH]] [FILE.{}]",
         stencilcraft_doc::FORMAT_EXTENSION
     );
 }
@@ -1454,17 +1454,22 @@ fn forwarded_args(launch: &launch_profile::Launch) -> Vec<std::ffi::OsString> {
     launch.passthrough_args_with_launcher_separator()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
     Help,
     Run {
         control_port: Option<u16>,
+        /// `--control-token` / `--control-token-file`, before the environment is read.
+        control_auth: craft_automation::args::ControlOptions,
         open_path: Option<String>,
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_cli_args(args: &[std::ffi::OsString], nightly: bool) -> Result<CliAction, String> {
     let mut control_port: Option<u16> = None;
+    let mut control_auth = craft_automation::args::ControlOptions::default();
     let mut open_path: Option<String> = None;
     let mut iter = args.iter();
     let mut files_only = false;
@@ -1491,6 +1496,15 @@ fn parse_cli_args(args: &[std::ffi::OsString], nightly: bool) -> Result<CliActio
                 );
             }
             Some("-h" | "--help") => return Ok(CliAction::Help),
+            Some(flag) if flag.starts_with("--control-token") => {
+                let mut rest = iter.by_ref().map_while(|v| v.to_str().map(str::to_owned));
+                if !control_auth
+                    .take_flag(flag, &mut rest)
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err(format!("unknown option {flag}"));
+                }
+            }
             _ => {
                 if !nightly || open_path.is_none() {
                     open_path = Some(arg.to_string_lossy().into_owned());
@@ -1503,6 +1517,7 @@ fn parse_cli_args(args: &[std::ffi::OsString], nightly: bool) -> Result<CliActio
     }
     Ok(CliAction::Run {
         control_port,
+        control_auth,
         open_path,
     })
 }
@@ -1533,6 +1548,29 @@ fn export_status(base: &str, warnings: &[String]) -> String {
         [first] => format!("{base} (1 warning: {first})"),
         [first, ..] => format!("{base} ({} warnings; first: {first})", warnings.len()),
     }
+}
+
+/// Resolves and validates the desktop control token when `--control PORT` is enabled.
+/// Uses the supplied token or token file (from CLI flags or `STENCILCRAFT_CONTROL_TOKEN[_FILE]`),
+/// or generates a fresh token and logs the startup notice to stderr.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_control_token(
+    control_port: Option<u16>,
+    control_auth: craft_automation::args::ControlOptions,
+) -> Result<Option<String>, String> {
+    let Some(port) = control_port else {
+        return Ok(None);
+    };
+    let names = craft_automation::args::EnvNames::for_app("STENCILCRAFT");
+    let mut options = craft_automation::args::ControlOptions::resolve_tokens(control_auth, &names)
+        .map_err(|e| e.to_string())?;
+    options.port = Some(port);
+    options
+        .check(&craft_automation::args::FlagNames::default(), &names)
+        .map_err(|e| e.to_string())?;
+    let token = options.server_token().map_err(|e| e.to_string())?;
+    eprintln!("stencilcraft: {}", options.token_notice(&token));
+    Ok(Some(token))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1589,16 +1627,21 @@ fn main() -> Result<(), String> {
     }
     let nightly = launch.profile.is_nightly();
 
-    let (control_port, open_path) = match parse_cli_args(&forwarded_args(&launch), nightly)? {
-        CliAction::Help => {
-            print_usage();
-            return Ok(());
-        }
-        CliAction::Run {
-            control_port,
-            open_path,
-        } => (control_port, open_path),
-    };
+    let (control_port, control_auth, open_path) =
+        match parse_cli_args(&forwarded_args(&launch), nightly)? {
+            CliAction::Help => {
+                print_usage();
+                return Ok(());
+            }
+            CliAction::Run {
+                control_port,
+                control_auth,
+                open_path,
+            } => (control_port, control_auth, open_path),
+        };
+    // The control socket takes commands that read and write files and drive the cutter, so it
+    // always has a token: the one given (flag or STENCILCRAFT_CONTROL_TOKEN[_FILE]) or a fresh one.
+    let control = resolve_control_token(control_port, control_auth)?;
 
     let mut session = nightly_session::shared();
     let mut previous_unclean = false;
@@ -1655,6 +1698,7 @@ fn main() -> Result<(), String> {
     let mut app = StencilApp::new(open_path.as_deref());
     let install_frame = decision;
     app.control_port = control_port;
+    app.control_token = control;
     app.nightly_session = session.clone();
     if previous_unclean {
         app.unclean_notice_shown = true;
@@ -2277,6 +2321,8 @@ pub struct StencilApp {
     /// Port requested with `--control`; the socket starts once eframe hands us the
     /// paint context, so requests can wake the window.
     pub control_port: Option<u16>,
+    /// The token every control connection must present (set with `control_port`).
+    pub control_token: Option<String>,
     /// Queued control requests, handled on the UI thread against `engine`.
     pub control_jobs: Option<control::Jobs>,
     control_hardware: Option<std::sync::mpsc::Receiver<()>>,
@@ -2891,6 +2937,7 @@ impl StencilApp {
             in_dock_pass: false,
             dock_pass_ops: Vec::new(),
             control_port: None,
+            control_token: None,
             control_jobs: None,
             control_hardware: None,
             synthetic_events: std::collections::VecDeque::new(),
@@ -3079,9 +3126,9 @@ impl StencilApp {
                 self.workspace = starter_workspace();
             }
         }
-        if let Some(port) = self.control_port {
+        if let (Some(port), Some(token)) = (self.control_port, self.control_token.clone()) {
             let wake = framework::root_wake(&cc.egui_ctx);
-            self.control_jobs = control::serve(port, move || wake.wake());
+            self.control_jobs = control::serve(port, token, move || wake.wake());
             if self.control_jobs.is_some() {
                 control_access::install(&cc.egui_ctx);
             }
@@ -15451,6 +15498,7 @@ profiles = [
             parse_cli_args(&forwarded_args(&launch), true).expect("first file wins"),
             CliAction::Run {
                 control_port: None,
+                control_auth: Default::default(),
                 open_path: Some("first.stencilcraft".into()),
             }
         );
@@ -15463,6 +15511,7 @@ profiles = [
                 parse_cli_args(&forwarded_args(&launch), true).expect("leading-dash file path"),
                 CliAction::Run {
                     control_port: None,
+                    control_auth: Default::default(),
                     open_path: Some(leading_dash.into()),
                 }
             );
@@ -15477,6 +15526,7 @@ profiles = [
             parse_cli_args(&forwarded_args(&launch), true).expect("repeated separator"),
             CliAction::Run {
                 control_port: None,
+                control_auth: Default::default(),
                 open_path: Some("nested.stencilcraft".into()),
             }
         );
@@ -15488,6 +15538,7 @@ profiles = [
             parse_cli_args(&forwarded_args(&direct_file), true).expect("direct file"),
             CliAction::Run {
                 control_port: None,
+                control_auth: Default::default(),
                 open_path: Some("direct.stencilcraft".into()),
             }
         );
@@ -15515,6 +15566,7 @@ profiles = [
                 .expect("stable control and file"),
             CliAction::Run {
                 control_port: Some(9123),
+                control_auth: Default::default(),
                 open_path: Some("sheet.stencilcraft".into()),
             }
         );
@@ -15522,6 +15574,7 @@ profiles = [
             parse_cli_args(&args(&["--", "--control"]), false).expect("file after separator"),
             CliAction::Run {
                 control_port: None,
+                control_auth: Default::default(),
                 open_path: Some("--control".into()),
             }
         );
@@ -15531,6 +15584,92 @@ profiles = [
         );
         assert!(parse_cli_args(&args(&["--control"]), false).is_err());
         assert!(parse_cli_args(&args(&["--control", "not-a-port"]), false).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut argv = args(&["--control", "7979", "--control-token-file"]);
+            argv.push(std::ffi::OsString::from_vec(vec![0xff]));
+            assert!(parse_cli_args(&argv, false).is_err());
+        }
+
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let CliAction::Run {
+            control_port,
+            control_auth,
+            open_path,
+        } = parse_cli_args(
+            &args(&[
+                "--control",
+                "7979",
+                "--control-token",
+                token,
+                "cut.stencilcraft",
+            ]),
+            false,
+        )
+        .expect("control token flag")
+        else {
+            panic!("expected Run action");
+        };
+        assert_eq!(control_port, Some(7979));
+        assert_eq!(control_auth.token.as_deref(), Some(token));
+        assert_eq!(open_path.as_deref(), Some("cut.stencilcraft"));
+        assert_eq!(
+            resolve_control_token(None, control_auth.clone()).expect("no port returns None"),
+            None
+        );
+        if std::env::var_os("STENCILCRAFT_CONTROL_TOKEN_FILE").is_none() {
+            assert_eq!(
+                resolve_control_token(control_port, control_auth).expect("supplied token"),
+                Some(token.to_string())
+            );
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("sc-control-token-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let token_file = dir.join("ctl.token");
+        let file_arg = format!("--control-token-file={}", token_file.display());
+        let CliAction::Run {
+            control_port,
+            control_auth: file_auth,
+            ..
+        } = parse_cli_args(&args(&["--control", "7979", &file_arg]), false)
+            .expect("token file flag")
+        else {
+            panic!("expected Run action");
+        };
+        assert_eq!(file_auth.token_file.as_deref(), Some(token_file.as_path()));
+        if std::env::var_os("STENCILCRAFT_CONTROL_TOKEN").is_none() {
+            let created = resolve_control_token(control_port, file_auth.clone())
+                .expect("creates token file")
+                .expect("token returned");
+            assert_eq!(created.len(), 64);
+            let reread = resolve_control_token(control_port, file_auth)
+                .expect("reads existing token file")
+                .expect("token returned");
+            assert_eq!(reread, created);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Both token and token file conflict when --control is set.
+        let CliAction::Run {
+            control_port,
+            control_auth: both,
+            ..
+        } = parse_cli_args(
+            &args(&["--control", "7979", "--control-token", token, &file_arg]),
+            false,
+        )
+        .expect("parses both flags")
+        else {
+            panic!("expected Run action");
+        };
+        assert!(resolve_control_token(control_port, both).is_err());
+
+        // Unknown --control-token* option and missing value fail cleanly.
+        assert!(parse_cli_args(&args(&["--control-token-extra", "x"]), false).is_err());
+        assert!(parse_cli_args(&args(&["--control-token"]), false).is_err());
     }
 
     #[test]

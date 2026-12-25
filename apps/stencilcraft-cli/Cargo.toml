@@ -16,6 +16,7 @@ name = "make-raster-photo"
 path = "src/bin/make-raster-photo.rs"
 
 [dependencies]
+craft-automation = { workspace = true }
 craft-file-formats = { workspace = true }
 craft-jsonrpc = { workspace = true }
 craft-svg = { workspace = true }

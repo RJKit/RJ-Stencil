@@ -83,13 +83,26 @@ fn main() -> Result<(), String> {
     }
 }
 
-/// `mcp [--control PORT]`: headless session by default, relay to the desktop window
-/// with `--control`.
+/// `mcp [--control PORT [--control-token TOKEN | --control-token-file PATH]]`: headless
+/// session by default, relay to the desktop window with `--control`.
 fn mcp_command(args: &[String]) -> Result<(), String> {
     let mut port: Option<u16> = None;
+    let mut auth = craft_automation::args::ControlOptions::default();
     let mut i = 0;
     while i < args.len() {
         match args.get(i).map(String::as_str).unwrap_or("") {
+            flag if flag.starts_with("--control-token") => {
+                let mut rest = args[i + 1..].iter().cloned();
+                let before = rest.len();
+                if !auth
+                    .take_flag(flag, &mut rest)
+                    .map_err(|e| format!("mcp: {e}"))?
+                {
+                    return Err(format!("mcp: unknown argument {flag}"));
+                }
+                // `--flag value` consumed the next argument; `--flag=value` did not.
+                i += before - rest.len();
+            }
             "--control" => {
                 i += 1;
                 let value = args.get(i).ok_or("mcp: --control needs a port")?;
@@ -101,10 +114,15 @@ fn mcp_command(args: &[String]) -> Result<(), String> {
                 );
             }
             "-h" | "--help" => {
-                println!("usage: stencilcraft-cli mcp [--control PORT]");
+                println!(
+                    "usage: stencilcraft-cli mcp [--control PORT [--control-token TOKEN | --control-token-file PATH]]"
+                );
                 println!("      Without --control the server owns a headless session.");
                 println!(
                     "      With --control PORT every request is relayed to the running app's\n      control socket, so agents drive the document that is open in the window."
+                );
+                println!(
+                    "      Pass the app's control token (printed at start when generated, or the\n      supplied token / token file) here, or through STENCILCRAFT_CONTROL_TOKEN\n      or STENCILCRAFT_CONTROL_TOKEN_FILE."
                 );
                 return Ok(());
             }
@@ -113,7 +131,19 @@ fn mcp_command(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     match port {
-        Some(port) => mcp_proxy::run(port),
+        Some(port) => {
+            let names = craft_automation::args::EnvNames::for_app("STENCILCRAFT");
+            let auth = craft_automation::args::ControlOptions::resolve_tokens(auth, &names)
+                .map_err(|e| format!("mcp: {e}"))?;
+            let token = craft_automation::security::client_token(
+                auth.token.as_deref(),
+                auth.token_file.as_deref(),
+                &craft_automation::args::FlagNames::default(),
+                &names,
+            )
+            .map_err(|e| format!("mcp: {e}"))?;
+            mcp_proxy::run(port, &token)
+        }
         None => mcp_loop(),
     }
 }
@@ -369,7 +399,7 @@ fn print_help() {
         "{}",
         mail_merge::USAGE.replace("usage: stencilcraft-cli ", "  ")
     );
-    println!("  mcp [--control PORT]");
+    println!("  mcp [--control PORT [--control-token TOKEN | --control-token-file PATH]]");
     println!("      MCP and legacy JSON-lines control on stdio (docs/mcp.md).");
     println!("      With --control, requests drive the document open in the desktop app.");
     println!("  cut --in FILE [--model ID] [--media …] [--bbox] [--out FILE] [--device DEV]");
