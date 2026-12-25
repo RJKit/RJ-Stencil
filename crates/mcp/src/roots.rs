@@ -123,26 +123,27 @@ impl Roots {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(refuse()),
         }
-        let relative = full.strip_prefix(&self.read).map_err(|_| refuse())?;
-        let mut path = self.read.clone();
-        let mut missing = false;
-        for component in relative.components() {
-            let Component::Normal(name) = component else {
-                return Err(refuse());
-            };
-            path.push(name);
-            if !missing {
-                match std::fs::symlink_metadata(&path) {
-                    Ok(meta) if meta.is_dir() => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
-                    _ => return Err(refuse()),
-                }
+        // Resolve the nearest existing parent, including aliases of the root.
+        // Limit probes independently of the request size. A dangling symlink
+        // has metadata, so its failed canonicalization stops the search.
+        for ancestor in full.ancestors().take(128) {
+            match std::fs::symlink_metadata(ancestor) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(refuse()),
+                Ok(_) => {}
             }
+            let parent = self.canonicalize_checked(&self.read, ancestor, requested, "read")?;
+            let suffix = full.strip_prefix(ancestor).map_err(|_| refuse())?;
+            if !parent.is_dir()
+                || suffix
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+            {
+                return Err(refuse());
+            }
+            return to_utf8(&parent.join(suffix), requested);
         }
-        if !missing {
-            return Err(refuse());
-        }
-        to_utf8(&path, requested)
+        Err(refuse())
     }
 
     fn join(&self, root: &Path, requested: &str, what: &str) -> Result<PathBuf, ProtocolError> {
@@ -270,6 +271,20 @@ mod tests {
         assert!(roots.stored_font("fonts/../../outside.ttf").is_err());
         assert!(roots.read_path("fonts/missing.ttf").is_err());
         assert!(roots.stored_font(&"a/".repeat(32768)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_font_accepts_an_absolute_root_alias() {
+        let (read, write, outside) = dirs("font-alias");
+        let alias = outside.join("alias");
+        std::os::unix::fs::symlink(&read, &alias).unwrap();
+        let roots = Roots::new(&alias, &write).unwrap();
+        let requested = alias.join("fonts/missing.ttf");
+        assert_eq!(
+            Path::new(&roots.stored_font(requested.to_str().unwrap()).unwrap()),
+            roots.read_root().join("fonts/missing.ttf")
+        );
     }
 
     #[cfg(unix)]

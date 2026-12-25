@@ -211,6 +211,24 @@ impl Session {
     }
 
     fn run_command(&mut self, command: Command) -> Result<serde_json::Value, ProtocolError> {
+        // A document can stay open across filesystem changes. Check stored
+        // references again before the engine can lay out or duplicate live text.
+        if let Some(roots) = &self.roots {
+            fn check(roots: &Roots, shape: &stencilcraft_doc::Shape) -> Result<(), ProtocolError> {
+                if let Some(file) = shape.text.as_ref().and_then(|t| t.font.file.as_deref()) {
+                    roots.stored_font(file)?;
+                }
+                if let Some(group) = &shape.production.group {
+                    for member in &group.members {
+                        check(roots, member)?;
+                    }
+                }
+                Ok(())
+            }
+            for shape in self.engine.doc.shapes() {
+                check(roots, shape)?;
+            }
+        }
         let effect = match (&self.hardware, &command) {
             (HardwareAccess::Editor, Command::Hardware(_)) => {
                 return Err(ProtocolError::Bad(
@@ -3041,6 +3059,20 @@ mod tests {
                 .unwrap()
                 .join("fonts/missing.ttf")
         );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("outside"), base.join("read/fonts")).unwrap();
+            let reply = session
+                .handle_line(
+                    &serde_json::json!({
+                        "id": 3, "method":"text.edit", "params":{"id":id, "text":"edit"}
+                    })
+                    .to_string(),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(reply.contains("outside the read root"), "{reply}");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
