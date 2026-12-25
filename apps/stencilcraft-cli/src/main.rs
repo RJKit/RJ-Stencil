@@ -129,6 +129,9 @@ fn mcp_command(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     match port {
+        Some(_) if read_root.is_some() || write_root.is_some() => {
+            Err("mcp: --control takes no automation roots: the desktop app is not confined".into())
+        }
         Some(port) => mcp_proxy::run(port),
         None => {
             let (Some(read), Some(write)) = (read_root, write_root) else {

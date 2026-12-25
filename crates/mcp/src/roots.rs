@@ -39,6 +39,12 @@ fn open_root(path: &Path, what: &str) -> Result<PathBuf, String> {
             path.display()
         ));
     }
+    if canonical.to_str().is_none() {
+        return Err(format!(
+            "the automation {what} root `{}` is not valid UTF-8",
+            path.display()
+        ));
+    }
     Ok(canonical)
 }
 
@@ -64,10 +70,8 @@ impl Roots {
     /// An existing file or folder below the read root; returns the canonical path.
     pub fn read_path(&self, requested: &str) -> Result<String, ProtocolError> {
         let full = self.join(&self.read, requested, "read")?;
-        let canonical =
-            std::fs::canonicalize(&full).map_err(|e| bad(format!("{requested}: {e}")))?;
-        self.inside(&self.read, &canonical, requested, "read")?;
-        Ok(to_string(&canonical))
+        let canonical = self.canonicalize_checked(&self.read, &full, requested, "read")?;
+        to_utf8(&canonical, requested)
     }
 
     /// A file to create or replace below the write root; returns the path to write.
@@ -80,8 +84,7 @@ impl Roots {
             .filter(|n| n != ".." && n != ".")
             .ok_or_else(|| bad(format!("`{requested}` does not name a file")))?;
         let parent = full.parent().unwrap_or(&self.write);
-        let parent = std::fs::canonicalize(parent).map_err(|e| bad(format!("{requested}: {e}")))?;
-        self.inside(&self.write, &parent, requested, "write")?;
+        let parent = self.canonicalize_checked(&self.write, parent, requested, "write")?;
         let target = parent.join(leaf);
         if let Ok(meta) = std::fs::symlink_metadata(&target)
             && meta.file_type().is_symlink()
@@ -90,7 +93,47 @@ impl Roots {
                 "`{requested}` is a link; agents can't write through links"
             )));
         }
-        Ok(to_string(&target))
+        to_utf8(&target, requested)
+    }
+
+    fn canonicalize_checked(
+        &self,
+        root: &Path,
+        path: &Path,
+        requested: &str,
+        what: &str,
+    ) -> Result<PathBuf, ProtocolError> {
+        match std::fs::canonicalize(path) {
+            Ok(canonical) => {
+                self.inside(root, &canonical, requested, what)?;
+                Ok(canonical)
+            }
+            Err(err) => {
+                for ancestor in path.ancestors().skip(1) {
+                    if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+                        self.inside(root, &canonical, requested, what)?;
+                        break;
+                    }
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(path)
+                    && meta.file_type().is_symlink()
+                    && let Ok(target) = std::fs::read_link(path)
+                {
+                    let resolved = if target.is_absolute() {
+                        target
+                    } else {
+                        path.parent().unwrap_or(root).join(target)
+                    };
+                    for ancestor in resolved.ancestors() {
+                        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+                            self.inside(root, &canonical, requested, what)?;
+                            break;
+                        }
+                    }
+                }
+                Err(bad(format!("{requested}: {err}")))
+            }
+        }
     }
 
     fn join(&self, root: &Path, requested: &str, what: &str) -> Result<PathBuf, ProtocolError> {
@@ -129,8 +172,10 @@ impl Roots {
     }
 }
 
-fn to_string(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
+fn to_utf8(path: &Path, requested: &str) -> Result<String, ProtocolError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| bad(format!("`{requested}` resolves to a non-UTF-8 path")))
 }
 
 #[cfg(test)]
@@ -208,5 +253,45 @@ mod tests {
         assert!(Roots::new(&read.join("f"), &write).is_err());
         assert!(Roots::new(&read.join("missing"), &write).is_err());
         assert!(Roots::new(Path::new(""), &write).is_err());
+    }
+
+    #[test]
+    fn missing_paths_outside_roots_report_outside_not_missing() {
+        let (read, write, outside) = dirs("missing-outside");
+        let roots = Roots::new(&read, &write).unwrap();
+        let read_err = roots
+            .read_path("../outside/does-not-exist.svg")
+            .unwrap_err()
+            .to_string();
+        assert!(read_err.contains("outside the read root"), "{read_err}");
+        let abs_read_err = roots
+            .read_path(outside.join("no-dir/no-file.svg").to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            abs_read_err.contains("outside the read root"),
+            "{abs_read_err}"
+        );
+        let write_err = roots
+            .write_path("../outside/no-dir/out.svg")
+            .unwrap_err()
+            .to_string();
+        assert!(write_err.contains("outside the write root"), "{write_err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_canonical_paths_are_rejected_without_lossy_substitution() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        let (read, write, _) = dirs("non-utf8");
+        let raw = OsStr::from_bytes(b"bad-\xff.svg");
+        let target = read.join(raw);
+        if std::fs::write(&target, "x").is_ok() {
+            std::os::unix::fs::symlink(&target, read.join("alias.svg")).unwrap();
+            let roots = Roots::new(&read, &write).unwrap();
+            let err = roots.read_path("alias.svg").unwrap_err().to_string();
+            assert!(err.contains("non-UTF-8"), "{err}");
+        }
     }
 }

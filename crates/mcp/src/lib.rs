@@ -162,6 +162,38 @@ impl Session {
         }
     }
 
+    /// Validate and canonicalize every stored `font.file` in a loaded document so later
+    /// `text.edit` or `text.ungroup` calls cannot read outside the read root.
+    fn confine_shape_fonts(
+        &self,
+        shape: &mut stencilcraft_doc::Shape,
+    ) -> Result<(), ProtocolError> {
+        if let Some(text) = shape.text.as_deref_mut()
+            && let Some(file) = text.font.file.as_mut()
+        {
+            *file = self.read_path(file)?;
+        }
+        if let Some(group) = shape.production.group.as_deref_mut() {
+            for member in &mut group.members {
+                self.confine_shape_fonts(member)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn confine_document_fonts(
+        &self,
+        doc: &mut stencilcraft_doc::Document,
+    ) -> Result<(), ProtocolError> {
+        if self.roots.is_none() {
+            return Ok(());
+        }
+        for shape in &mut doc.shapes {
+            self.confine_shape_fonts(shape)?;
+        }
+        Ok(())
+    }
+
     /// An editor thread cannot block on device I/O, including inside an MCP batch.
     pub fn on_editor_thread(mut self) -> Self {
         self.hardware = HardwareAccess::Editor;
@@ -337,7 +369,8 @@ impl Session {
         match method {
             "doc.open" => {
                 let path = str_param(params, "path")?;
-                let (doc, warnings) = open_document(path.as_str())?;
+                let (mut doc, warnings) = open_document(path.as_str())?;
+                self.confine_document_fonts(&mut doc)?;
                 let result = serde_json::json!({
                     "layers": doc.layers.len(),
                     "operations": doc.operations.len(),
@@ -457,8 +490,10 @@ impl Session {
                 )
                 .map_err(|e| ProtocolError::Bad(e.to_string()))?;
                 let count = pieces.len();
-                for (i, piece) in pieces.iter().enumerate() {
-                    let tile_path = self.write_path(&format!("{path}-{i:02}.svg"))?;
+                let tile_paths: Vec<String> = (0..count)
+                    .map(|i| self.write_path(&format!("{path}-{i:02}.svg")))
+                    .collect::<Result<_, _>>()?;
+                for (piece, tile_path) in pieces.iter().zip(tile_paths) {
                     let text = stencilcraft_import::write_document(piece, "svg", 300.0)
                         .map_err(|e| ProtocolError::Bad(e.to_string()))?;
                     std::fs::write(&tile_path, text)
@@ -656,15 +691,17 @@ impl Session {
                     .get("dpi")
                     .and_then(serde_json::Value::as_f64)
                     .unwrap_or(300.0);
-                for (i, sheet) in sheets.iter().enumerate() {
+                let stem = path.strip_suffix(".png").unwrap_or(&path);
+                let targets: Vec<String> = if sheets.len() == 1 {
+                    vec![path.clone()]
+                } else {
+                    (0..sheets.len())
+                        .map(|i| self.write_path(&format!("{stem}-{i:02}.png")))
+                        .collect::<Result<_, _>>()?
+                };
+                for (sheet, file) in sheets.iter().zip(targets) {
                     let png = stencilcraft_layout::sheet_to_png(sheet, dpi)
                         .map_err(|e| ProtocolError::Bad(e.to_string()))?;
-                    let file = if sheets.len() == 1 {
-                        path.clone()
-                    } else {
-                        let stem = path.strip_suffix(".png").unwrap_or(&path);
-                        self.write_path(&format!("{stem}-{i:02}.png"))?
-                    };
                     std::fs::write(&file, png)
                         .map_err(|e| ProtocolError::Bad(format!("{file}: {e}")))?;
                     written.push(file);
@@ -2805,38 +2842,206 @@ mod tests {
     #[test]
     fn confined_session_refuses_escaping_paths() {
         let (mut session, base) = confined_session("escape");
-        let outside = base.join("outside").join("x.svg");
-        std::fs::write(&outside, "<svg/>").unwrap();
-        for (method, path) in [
-            ("doc.open", outside.to_str().unwrap()),
-            ("import.file", "../outside/x.svg"),
-            ("doc.save", "../outside/x.stencilcraft"),
-            ("export.svg", outside.to_str().unwrap()),
-            ("export.dxf", "../outside/x.dxf"),
-            ("export.gcode", "../outside/x.gcode"),
-            ("export.pdf", "../outside/x.pdf"),
-            ("export.image", "../outside/x.png"),
-            ("export.print-sheet", "../outside/x.pdf"),
-            ("tile.run", "../outside/tile"),
-            ("tile.preview", "../outside/tile"),
-            ("machine.dry_run", "../outside/x.bin"),
+        session
+            .engine
+            .run(Command::ShapeAddRect {
+                x: 10.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+            })
+            .unwrap();
+        let outside_svg = base.join("outside").join("x.svg");
+        std::fs::write(
+            &outside_svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm"><rect width="5" height="5"/></svg>"#,
+        )
+        .unwrap();
+        let outside_doc = base.join("outside").join("x.stencilcraft");
+        stencilcraft_doc::save_to(&session.engine.doc, outside_doc.to_str().unwrap()).unwrap();
+        for (method, path, expected) in [
+            (
+                "doc.open",
+                outside_doc.to_str().unwrap(),
+                "outside the read root",
+            ),
+            ("import.file", "../outside/x.svg", "outside the read root"),
+            (
+                "doc.save",
+                "../outside/saved.stencilcraft",
+                "outside the write root",
+            ),
+            (
+                "export.svg",
+                base.join("outside").join("out.svg").to_str().unwrap(),
+                "outside the write root",
+            ),
+            ("export.dxf", "../outside/x.dxf", "outside the write root"),
+            (
+                "export.gcode",
+                "../outside/x.gcode",
+                "outside the write root",
+            ),
+            ("export.pdf", "../outside/x.pdf", "outside the write root"),
+            ("export.image", "../outside/x.png", "outside the write root"),
+            (
+                "export.print-sheet",
+                "../outside/print.pdf",
+                "outside the write root",
+            ),
+            ("tile.run", "../outside/tile", "outside the write root"),
+            (
+                "tile.preview",
+                "../outside/tile-preview.svg",
+                "outside the write root",
+            ),
+            (
+                "machine.dry_run",
+                "../outside/x.bin",
+                "outside the write root",
+            ),
         ] {
-            let params = serde_json::json!({"path": path, "sheet_w": 100.0, "sheet_h": 100.0});
+            let params = serde_json::json!({
+                "path": path,
+                "model": "cameo-4",
+                "sheet_w": 100.0,
+                "sheet_h": 100.0,
+            });
+            let reply = session
+                .handle_line(
+                    &serde_json::json!({"id": 1, "method": method, "params": params}).to_string(),
+                )
+                .unwrap()
+                .unwrap();
             assert!(
-                !ok(
-                    &mut session,
-                    serde_json::json!({"id": 1, "method": method, "params": params})
-                ),
-                "{method} {path}"
+                reply.contains("\"ok\":false") && reply.contains(expected),
+                "{method} {path}: {reply}"
             );
         }
-        assert!(!base.join("outside").join("x.dxf").exists());
-        assert!(!base.join("outside").join("tile-00.svg").exists());
+        for file in [
+            "saved.stencilcraft",
+            "out.svg",
+            "x.dxf",
+            "x.gcode",
+            "x.pdf",
+            "x.png",
+            "print.pdf",
+            "tile-00.svg",
+            "tile-preview.svg",
+            "x.bin",
+        ] {
+            assert!(
+                !base.join("outside").join(file).exists(),
+                "escaped write created {file}"
+            );
+        }
         assert!(ok(
             &mut session,
             serde_json::json!({"id": 2, "method": "export.svg", "params": {"path": "a.svg"}})
         ));
         assert!(base.join("write").join("a.svg").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn confined_session_refuses_document_with_outside_font_path() {
+        let (mut session, base) = confined_session("doc-font");
+        let outside_font = base.join("outside").join("secret.ttf");
+        std::fs::write(&outside_font, [0u8; 8]).unwrap();
+
+        let mut engine = Engine::default();
+        engine
+            .run(Command::ShapeAddRect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            })
+            .unwrap();
+        let mut doc = engine.doc;
+        let id = doc.shapes().next().unwrap().id;
+        doc.get_shape_mut(id).unwrap().text = Some(Box::new(stencilcraft_doc::TextSpec {
+            text: "Hi".to_string(),
+            font: stencilcraft_doc::FontSpec {
+                family: "Custom".to_string(),
+                style: "Regular".to_string(),
+                file: Some(outside_font.to_string_lossy().into_owned()),
+            },
+            size: 12.0,
+            x: 0.0,
+            y: 0.0,
+            alignment: stencilcraft_doc::TextAlign::Left,
+            letter_spacing: 0.0,
+            line_spacing: 100.0,
+            kerning: true,
+            vertical: false,
+            weld: false,
+            flow: stencilcraft_doc::TextFlow::Straight,
+            letters: Vec::new(),
+            transform: stencilcraft_doc::IDENTITY_TRANSFORM,
+            wrap_width_mm: None,
+            underline: false,
+        }));
+        let native = base.join("read").join("with-outside-font.stencilcraft");
+        stencilcraft_doc::save_to(&doc, native.to_str().unwrap()).unwrap();
+
+        let reply = session
+            .handle_line(
+                &serde_json::json!({
+                    "id": 1,
+                    "method": "doc.open",
+                    "params": {"path": "with-outside-font.stencilcraft"}
+                })
+                .to_string(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            reply.contains("\"ok\":false") && reply.contains("outside the read root"),
+            "{reply}"
+        );
+        assert_eq!(
+            session.engine.doc.shape_count(),
+            0,
+            "rejected document must not be installed"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tile_run_checks_all_derived_paths_before_writing_any_tile() {
+        let (mut session, base) = confined_session("tile-atomic");
+        session
+            .engine
+            .run(Command::ShapeAddRect {
+                x: 10.0,
+                y: 10.0,
+                width: 80.0,
+                height: 80.0,
+            })
+            .unwrap();
+        std::os::unix::fs::symlink(
+            base.join("outside").join("victim.svg"),
+            base.join("write").join("sheet-01.svg"),
+        )
+        .unwrap();
+        let reply = session
+            .handle_line(
+                &serde_json::json!({
+                    "id": 1,
+                    "method": "tile.run",
+                    "params": {"path": "sheet", "sheet_w": 50.0, "sheet_h": 100.0}
+                })
+                .to_string(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(reply.contains("\"ok\":false"), "{reply}");
+        assert!(
+            !base.join("write").join("sheet-00.svg").exists(),
+            "earlier tiles must not be written when a later tile path is refused"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

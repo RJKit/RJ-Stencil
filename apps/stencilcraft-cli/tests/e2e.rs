@@ -1247,6 +1247,24 @@ fn mcp_refuses_to_start_without_both_roots() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    let mixed = bin()
+        .args([
+            "mcp",
+            "--control",
+            "9",
+            "--automation-read-root",
+            dir.to_str().unwrap(),
+            "--automation-write-root",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("CLI starts");
+    assert!(!mixed.status.success(), "--control must reject root flags");
+    assert!(
+        String::from_utf8_lossy(&mixed.stderr).contains("--control takes no automation roots"),
+        "{}",
+        String::from_utf8_lossy(&mixed.stderr)
+    );
 }
 
 #[test]
