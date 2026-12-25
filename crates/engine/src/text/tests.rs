@@ -1108,3 +1108,29 @@ fn smart_punctuation_converts_quotes_dashes_and_ellipses_and_undoes() {
         r#"It's "clean" -- wait..."#
     );
 }
+
+#[test]
+fn mirrored_text_keeps_its_reflection_when_edited() {
+    let mut engine = Engine::default();
+    let id = add(&mut engine, spec("I", pen()));
+    let Effect::ShapesAdded { ids } = engine
+        .run(Command::ShapesMirrorCopy {
+            ids: vec![id],
+            side: crate::Side::Right,
+            gap_mm: 2.0,
+        })
+        .unwrap()
+    else {
+        panic!("expected a mirror copy")
+    };
+    let copy = ids[0];
+    engine
+        .run(Command::TextEdit(TextEdit {
+            id: copy,
+            text: Some("F".into()),
+            ..TextEdit::default()
+        }))
+        .unwrap();
+    let edited = engine.doc.get_shape(copy).unwrap().text.as_ref().unwrap();
+    assert!(Affine::new(edited.transform).determinant() < 0.0);
+}

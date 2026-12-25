@@ -3589,11 +3589,18 @@ impl Engine {
         let mut sources = Vec::with_capacity(source_ids.len());
         let mut attach_counts: BTreeMap<u64, usize> = BTreeMap::new();
         for &id in source_ids {
-            let shape = self
+            let mut shape = self
                 .doc
                 .get_shape(id)
                 .ok_or_else(|| EngineError::Invalid(format!("{command}: no shape has id {id}")))?
                 .clone();
+            // Normalize once per source. If a font is unavailable, keep the
+            // stored spec and outlines so copying still works offline.
+            if shape.text.is_some()
+                && let Ok(spec) = text::current_spec(self, id, command)
+            {
+                shape.text = Some(Box::new(spec));
+            }
             if let Some(attach) = shape.production.attach {
                 *attach_counts.entry(attach).or_insert(0) += 1;
             }
@@ -3633,12 +3640,7 @@ impl Engine {
         }
 
         // Allocate fresh attach group ids for attached pairs/groups replicated together.
-        let mut next_attach = self
-            .doc
-            .shapes()
-            .filter_map(|s| s.production.attach)
-            .max()
-            .unwrap_or(0);
+        let mut free_attach_ids = production::free_attach_ids(&self.doc);
         let shared_attaches: Vec<u64> = attach_counts
             .iter()
             .filter_map(|(&group, &count)| (count >= 2).then_some(group))
@@ -3647,8 +3649,8 @@ impl Engine {
         for _ in transforms {
             let mut remap = BTreeMap::new();
             for &group in &shared_attaches {
-                next_attach = next_attach
-                    .checked_add(1)
+                let next_attach = free_attach_ids
+                    .next()
                     .ok_or_else(|| EngineError::Internal("attach group ids exhausted".into()))?;
                 remap.insert(group, next_attach);
             }
@@ -3716,7 +3718,7 @@ impl Engine {
         let mut next_id = self.doc.next_shape_id;
         let mut new_ids = Vec::with_capacity(total);
         let mut paths = transformed_paths.into_iter();
-        for attach_remap in &replica_attaches {
+        for (attach_remap, &transform) in replica_attaches.iter().zip(transforms) {
             for source in &sources {
                 let path = paths
                     .next()
@@ -3726,6 +3728,9 @@ impl Engine {
                 let mut copy = source.shape.clone();
                 copy.id = id;
                 copy.path = path;
+                if let Some(spec) = copy.text.as_deref_mut() {
+                    text::transform_spec(spec, transform);
+                }
                 copy.locked = false;
                 copy.production.attach = source
                     .shape
@@ -5371,7 +5376,24 @@ mod tests {
         assert_ne!(dup_attach_a, orig_attach);
 
         // Duplicated live text stays editable via `text.edit`.
-        assert!(engine.doc.get_shape(dup_text).unwrap().text.is_some());
+        let copy_spec = engine
+            .doc
+            .get_shape(dup_text)
+            .unwrap()
+            .text
+            .as_deref()
+            .unwrap();
+        let source_spec = engine
+            .doc
+            .get_shape(text_id)
+            .unwrap()
+            .text
+            .as_deref()
+            .unwrap();
+        assert_eq!(
+            (copy_spec.x, copy_spec.y),
+            (source_spec.x + 30.0, source_spec.y + 10.0)
+        );
         engine
             .run(
                 serde_json::from_value(json!({
@@ -5406,6 +5428,20 @@ mod tests {
         let solo = engine.doc.get_shape(solo_ids[0]).unwrap();
         assert_eq!(solo.production.attach, None);
         assert_eq!(solo.production.fill_color.as_deref(), Some("#112233"));
+
+        // Reattaching the second original must not claim the copies' group.
+        engine
+            .run(
+                serde_json::from_value(json!({
+                    "command": "shapes.attach", "params": {"ids": [text_id, solo_ids[0]]}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_ne!(
+            engine.doc.get_shape(text_id).unwrap().production.attach,
+            dup_attach_a
+        );
 
         // Duplicating a shape in a locked operation must never mutate the locked operation.
         let score_op_id = engine

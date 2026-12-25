@@ -1104,7 +1104,11 @@ fn anchor_points(path: &BezPath) -> Vec<Point> {
 }
 
 /// The live spec of shape `id` with the moves made to the shape since its layout folded in.
-fn current_spec(engine: &Engine, id: u64, command: &str) -> Result<TextSpec, EngineError> {
+pub(crate) fn current_spec(
+    engine: &Engine,
+    id: u64,
+    command: &str,
+) -> Result<TextSpec, EngineError> {
     let shape = engine
         .doc
         .get_shape(id)
@@ -1128,9 +1132,13 @@ fn current_spec(engine: &Engine, id: u64, command: &str) -> Result<TextSpec, Eng
             )
         })?
     };
-    spec.transform = (moved * Affine::new(spec.transform)).as_coeffs();
-    fold_translation(&mut spec);
+    transform_spec(&mut spec, moved);
     Ok(spec)
+}
+
+pub(crate) fn transform_spec(spec: &mut TextSpec, moved: Affine) {
+    spec.transform = (moved * Affine::new(spec.transform)).as_coeffs();
+    fold_translation(spec);
 }
 
 /// A transform that only moves is kept in `x, y` (and an on-path path) instead.
