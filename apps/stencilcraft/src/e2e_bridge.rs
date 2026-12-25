@@ -117,11 +117,9 @@ impl StencilApp {
                     let key = egui::Key::from_name(name)
                         .ok_or_else(|| format!("unknown key `{name}`"))?;
                     let ctrl = event.get("ctrl").and_then(Value::as_bool).unwrap_or(false);
-                    let modifiers = egui::Modifiers {
-                        command: ctrl,
-                        ctrl,
-                        ..Default::default()
-                    };
+                    let shift = event.get("shift").and_then(Value::as_bool).unwrap_or(false);
+                    let alt = event.get("alt").and_then(Value::as_bool).unwrap_or(false);
+                    let modifiers = key_modifiers(ctrl, shift, alt, cfg!(target_os = "macos"));
                     for pressed in [true, false] {
                         queued.push(QueuedInput::Event(egui::Event::Key {
                             key,
@@ -208,11 +206,25 @@ impl StencilApp {
         Ok(json!({
             "images": images,
             "selected_image": self.selected_image,
+            "selected_images": self.selected_images,
             "selected_shapes": self.selected_shapes,
             "box_part": format!("{:?}", self.box_part),
             "pending_events": self.synthetic_events.len() + usize::from(self.synthetic_settle),
             "view": {"zoom": self.view.zoom, "pan_mm": [self.view.pan_mm.x, self.view.pan_mm.y]},
         }))
+    }
+}
+
+/// Map the control bridge's `ctrl`/`shift`/`alt` flags to platform-correct egui modifiers:
+/// on macOS, `"ctrl": true` represents the primary Command modifier (`mac_cmd + command`)
+/// without setting `ctrl` (which would turn `Cmd+Z` into `Cmd+Ctrl+Z`).
+fn key_modifiers(cmd: bool, shift: bool, alt: bool, is_mac: bool) -> egui::Modifiers {
+    egui::Modifiers {
+        alt,
+        ctrl: !is_mac && cmd,
+        shift,
+        mac_cmd: is_mac && cmd,
+        command: cmd,
     }
 }
 
@@ -275,5 +287,13 @@ mod tests {
             &json!({"jsonrpc": "2.0", "id": 1, "method": "ui.input"})
         ));
         assert!(!super::is_notification(&json!({"method": "ui.input"})));
+    }
+
+    #[test]
+    fn key_modifiers_map_primary_command_cleanly_on_macos_and_other_platforms() {
+        let mac = super::key_modifiers(true, true, false, true);
+        assert!(mac.command && mac.mac_cmd && !mac.ctrl && mac.shift && !mac.alt);
+        let linux = super::key_modifiers(true, false, true, false);
+        assert!(linux.command && linux.ctrl && !linux.mac_cmd && !linux.shift && linux.alt);
     }
 }

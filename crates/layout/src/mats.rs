@@ -30,6 +30,9 @@ pub struct PageOptions {
     pub mark_length_mm: f64,
     pub mark_thickness_mm: f64,
     pub mark_inset_mm: f64,
+    /// Compact marks: the right and bottom marks move in to the artwork, so a small job
+    /// takes less of the sheet. Not for Cricut marks, whose layout is fixed.
+    pub compact: bool,
 }
 
 impl Default for PageOptions {
@@ -41,6 +44,7 @@ impl Default for PageOptions {
             mark_length_mm: 0.787 * IN,
             mark_thickness_mm: 0.020 * IN,
             mark_inset_mm: 0.625 * IN,
+            compact: false,
         }
     }
 }
@@ -49,14 +53,11 @@ impl PageOptions {
     pub(crate) fn validate(&self) -> Result<()> {
         check_range(self.width_mm, 50.0, 1500.0, "page width_mm")?;
         check_range(self.height_mm, 50.0, 1500.0, "page height_mm")?;
-        check_range(self.mark_length_mm, 2.0, 100.0, "mark_length_mm")?;
+        let min_side = self.width_mm.min(self.height_mm);
         check_range(self.mark_thickness_mm, 0.1, 5.0, "mark_thickness_mm")?;
-        check_range(
-            self.mark_inset_mm,
-            self.mark_length_mm / 2.0,
-            self.width_mm.min(self.height_mm) / 3.0,
-            "mark_inset_mm (at least half the mark length, so the corner square fits)",
-        )?;
+        check_range(self.mark_inset_mm, 0.0, min_side / 3.0, "mark_inset_mm")?;
+        let max_len = 100.0_f64.min((min_side - 2.0 * self.mark_inset_mm) / 2.0);
+        check_range(self.mark_length_mm, 2.0, max_len, "mark_length_mm")?;
         Ok(())
     }
 }
@@ -300,7 +301,7 @@ struct Placed {
     x: f64,
     y: f64,
     deg: f64,
-    /// For a voxel placement, the whole map from the y-down (flipped) piece onto the mat.
+    /// For a voxel placement, the whole map from the piece onto the mat.
     affine: Option<Affine>,
 }
 
@@ -511,15 +512,9 @@ fn voxel_sheets(
         let area = |i: usize| all.get(i).map_or(0.0, |p| p.bounds.area());
         area(b).total_cmp(&area(a))
     });
-    // The pieces as they land on the y-down mat, so the masks are what gets cut.
-    let flip = Affine::scale_non_uniform(1.0, -1.0);
-    let flipped: Vec<(usize, Vec<BezPath>, Rect)> = order
+    let ordered: Vec<(usize, &Piece)> = order
         .iter()
         .filter_map(|&i| all.get(i).map(|p| (i, p)))
-        .map(|(i, p)| {
-            let paths = p.paths.iter().map(|path| flip * path.clone()).collect();
-            (i, paths, flip.transform_rect_bbox(p.bounds))
-        })
         .collect();
     // With spacing, craft-nest keeps `r` clear of every edge of the area it is given; give it
     // the area grown by `r` so pieces reach the edges, as the bounding boxes do. Its affines
@@ -534,7 +529,7 @@ fn voxel_sheets(
     let voxel_options = voxel::Options::new(cell)
         .with_angles(voxel_angles(rotation_step_deg))
         .with_spacing(spacing);
-    let mut left: Vec<usize> = (0..flipped.len()).collect();
+    let mut left: Vec<usize> = (0..ordered.len()).collect();
     let mut sheets: Vec<Vec<Placed>> = Vec::new();
     while !left.is_empty() {
         if sheets.len() >= MAX_MATS {
@@ -544,8 +539,8 @@ fn voxel_sheets(
         }
         let parts: Vec<Part<'_>> = left
             .iter()
-            .filter_map(|&k| flipped.get(k))
-            .map(|(_, paths, bounds)| Part::new(paths, *bounds))
+            .filter_map(|&k| ordered.get(k))
+            .map(|(_, piece)| Part::new(&piece.paths, piece.bounds))
             .collect();
         let Some(outcome) = voxel::pack(&parts, area, &voxel_options) else {
             return Ok(None);
@@ -556,7 +551,7 @@ fn voxel_sheets(
         }
         let mut sheet = Vec::with_capacity(outcome.placed.len());
         for packed in &outcome.placed {
-            let Some((piece, ..)) = left.get(packed.index).and_then(|&k| flipped.get(k)) else {
+            let Some((piece, ..)) = left.get(packed.index).and_then(|&k| ordered.get(k)) else {
                 return Ok(None);
             };
             sheet.push(Placed {
@@ -1135,27 +1130,21 @@ pub fn layout_mats(doc: &Document, options: &MatOptions) -> Result<MatLayout> {
                 let Some(piece) = pieces.get(placed.piece) else {
                     continue;
                 };
-                let y_down = Affine::scale_non_uniform(1.0, -1.0);
-                let (mut map, mut bounds, rotation_deg) = if let Some(packed) = placed.affine {
-                    // Voxel: the packer turned the flipped piece, clockwise on the y-down mat,
-                    // which is the other way round in the document.
-                    let map = packed * y_down;
+                // The mat is y down, like the document, so a piece only moves and turns.
+                let (mut map, mut bounds) = if let Some(map) = placed.affine {
                     let b = piece
                         .paths
                         .iter()
                         .filter_map(|p| stencilcraft_geom::bounds_of_shape(&(map * p.clone())))
                         .reduce(|a, b| a.union(b))
                         .unwrap_or_else(|| map.transform_rect_bbox(piece.bounds));
-                    (map, [b.x0, b.y0, b.x1, b.y1], (360.0 - placed.deg) % 360.0)
+                    (map, [b.x0, b.y0, b.x1, b.y1])
                 } else {
                     let (rot, rb) = piece.rotated(placed.deg);
                     let (px, py) = (region.x0 + placed.x, region.y0 + placed.y);
-                    // y-up document → y-down mat: the top of the piece meets the top of its
-                    // slot.
                     (
-                        Affine::translate((px - rb.x0, py + rb.y1)) * y_down * rot,
+                        Affine::translate((px - rb.x0, py - rb.y0)) * rot,
                         [px, py, px + rb.width(), py + rb.height()],
-                        placed.deg,
                     )
                 };
                 if mirror {
@@ -1172,7 +1161,7 @@ pub fn layout_mats(doc: &Document, options: &MatOptions) -> Result<MatLayout> {
                 placements.push(Placement {
                     shape_ids: piece.shape_ids.clone(),
                     copy: piece.copy,
-                    rotation_deg,
+                    rotation_deg: placed.deg,
                     transform: map.as_coeffs(),
                     bounds,
                 });
@@ -1889,6 +1878,56 @@ mod tests {
             nest: true,
             algorithm: NestAlgorithm::Voxel,
             ..MatOptions::default()
+        }
+    }
+
+    #[test]
+    fn pieces_keep_their_way_up_on_the_mat() {
+        let mut doc = Document::default();
+        doc.push_shape(0, l_path(10.0, 10.0, 60.0, 20.0)).unwrap();
+        let column = MatOptions::default();
+        let boxes = MatOptions {
+            nest: true,
+            algorithm: NestAlgorithm::BoundingBox,
+            ..MatOptions::default()
+        };
+        for base in [column, boxes, voxel_options()] {
+            for mirror in [false, true] {
+                let options = MatOptions {
+                    rotation_step_deg: 0.0,
+                    mirror_on: if mirror { vec![0] } else { Vec::new() },
+                    ..base.clone()
+                };
+                let layout = layout_mats(&doc, &options).unwrap();
+                let p = &layout.mats[0].placements[0];
+                let [x0, y0, x1, _] = p.bounds;
+                // The top edge of the piece stays its top edge; Mirror swaps left and right.
+                let (left, right) = if mirror { (x1, x0) } else { (x0, x1) };
+                for (corner, x) in [((10.0, 10.0), left), ((70.0, 10.0), right)] {
+                    let on_mat = p.affine() * kurbo::Point::from(corner);
+                    let off = on_mat.distance(kurbo::Point::new(x, y0));
+                    assert!(off < 1e-6, "{corner:?} at {on_mat:?} in {p:?}");
+                }
+            }
+        }
+        // Turned pieces are turned, not flipped over. This strip is too long for the mat unless
+        // it lies on the diagonal.
+        let mut doc = Document::default();
+        let strip = kurbo::Rect::new(0.0, 0.0, 330.0, 10.0).to_path(0.1);
+        doc.push_shape(0, strip).unwrap();
+        for base in [MatOptions::default(), voxel_options()] {
+            let options = MatOptions {
+                nest: true,
+                rotation_step_deg: 45.0,
+                ..base
+            };
+            let layout = layout_mats(&doc, &options).unwrap();
+            let p = &layout.mats[0].placements[0];
+            assert_ne!(p.rotation_deg % 180.0, 0.0, "{p:?}");
+            let turn = Affine::rotate(p.rotation_deg.to_radians()).as_coeffs();
+            for (got, want) in p.transform.iter().zip(turn).take(4) {
+                assert!((got - want).abs() < 1e-9, "{p:?}");
+            }
         }
     }
 

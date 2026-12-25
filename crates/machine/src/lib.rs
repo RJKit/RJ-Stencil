@@ -9,6 +9,47 @@ pub fn paths_from_polylines(polylines: &[stencilcraft_geom::Polyline]) -> Vec<Ve
     )
 }
 
+/// The `HOST:PORT` of a network device written `tcp://HOST:PORT` or `tcp:HOST:PORT`;
+/// `None` for a device that is not on the network.
+pub fn network_address(device: &str) -> Result<Option<&str>, MachineError> {
+    let Some(rest) = device.trim().strip_prefix("tcp:") else {
+        return Ok(None);
+    };
+    let address = rest
+        .strip_prefix("//")
+        .unwrap_or(rest)
+        .trim_end_matches('/');
+    let complete = address.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port != 0)
+    });
+    if !complete {
+        return Err(MachineError::Config(format!(
+            "`{device}`: expected tcp://HOST:PORT, for example tcp://192.168.1.20:9100"
+        )));
+    }
+    Ok(Some(address))
+}
+
+/// `TransportSpec::parse`, which also takes the `tcp://HOST:PORT` spelling.
+pub fn transport_spec(device: &str) -> Result<TransportSpec, MachineError> {
+    match network_address(device)? {
+        Some(address) => Ok(TransportSpec::Tcp(address.to_string())),
+        None => TransportSpec::parse(device),
+    }
+}
+
+/// Whether the app may send this machine's jobs over the network: the plotter languages,
+/// which are streamed as they are. A Silhouette send is a firmware handshake with status
+/// polls, not tried over TCP, and G-code takes laser power and mm/min, which the app's cutter
+/// settings cannot express; the CLI's `cut --device` still reaches both.
+pub fn network_capable(caps: &Capabilities) -> bool {
+    caps.encodable()
+        && matches!(
+            caps.protocol,
+            ProtocolId::Gpgl | ProtocolId::Hpgl | ProtocolId::Dmpl
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

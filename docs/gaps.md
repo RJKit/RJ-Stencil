@@ -50,7 +50,12 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
    registered sheet — the marks make it possible to align two sheets by hand, but the
    artwork is not re-joined for the machine. A separate `print-cut` command outputs
    artwork with three printable registration/alignment marks, but it does not send sensor
-   commands or calibrate a cutter. Tilings are capped at 4096 sheets.
+   commands or calibrate a cutter. Tilings are capped at 4096 sheets. Tiling defaults to
+   the page (the desktop status line, the CLI and `tile.run`/`tile.preview` warn with the
+   number of affected shapes when geometry extends past the page edge), and all three also
+   support tiling the visible artwork's bounds instead (`--tile-bounds artwork` /
+   `bounds: "artwork"` / Tile Area › Artwork), with configurable sheet size, overlap and
+   marks in the desktop export dialog.
 4. **G-code**: feed, cut and engrave power, repeated passes with an optional power
    ramp, and the `M4`/`M3` laser-mode switch are settable (`--feed`, `--power`,
    `--engrave-power`, `--passes`, `--ramp`, `--laser-mode`, and the same knobs on
@@ -125,10 +130,11 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
    undo and delete them, and traces them from the Trace panel (see item 24).
 12. **PDF/EPS/AI import and PDF/PNG/JPEG export**: vector paths from PDF, EPS/PS and
    `.ai` come in through VectorCraft's readers; fills, text, images and symbol instances
-   are dropped and every path becomes a cut shape. PDF export writes strokes only (no
-   placed images); PNG/JPEG export renders at a chosen dpi.
+   are dropped and every path becomes a cut shape. PDF export writes cut/engrave paths and
+   embeds placed raster images; PNG/JPEG export renders at a chosen dpi and preserves DPI
+   metadata on export and reimport.
 13. **Packaging**: window icon wired from embedded PNG asset (`APP_ICON_PNG`); Linux packaging tarball and Flatpak scripts (`packaging/linux/package.sh`, `flatpak-bundle.sh`) with `.desktop` and metainfo established.
-14. **Craft-libs and desktop UI**: `craft-ui`, `craft-theme`, `craft-window`, `craft-settings`, and `craft-atomic` are wired across the desktop application at the `storytold/craft-libs` design-system revision `053c0043`, with `craft-draw` supplying the Bezier/pen path editing. The app uses shared chrome (`TitleBar`, `MenuBar`, `OptionsBar`, `ToolRail`, `StatusBar`, `DockArea`) and installs the suite default theme, the same base VectorCraft relies on. Layout and visual parity with VectorCraft remain incomplete.
+14. **Craft-libs and desktop UI**: `craft-ui`, `craft-theme`, `craft-window`, `craft-settings`, and `craft-atomic` are wired across the desktop application at the `storytold/craft-libs` revision `875531c2`, with `craft-draw` supplying the Bezier/pen path editing. The app uses shared chrome (`TitleBar`, `MenuBar`, `OptionsBar`, `ToolRail`, `StatusBar`, `DockArea`) and installs the suite default theme, the same base VectorCraft relies on. Layout and visual parity with VectorCraft remain incomplete.
 15. **Typing and dialog behaviour on the new head**: `TextField` buffers typing until Enter, focus loss or commit, and a plain field passes Escape through instead of clearing. The text-dialog test encodes this; any UI that assumed per-keystroke updates should commit explicitly.
 16. **Visual parity with VectorCraft**: both apps share the craft-libs `suite_default` theme and chrome.
     - Top bar: StencilCraft has a Home button; the workspace switcher was removed (one layout only; Window › Reset Panels to Default restores it).
@@ -180,14 +186,20 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
     discovery and status queries; USB and registration-mark sessions need real hardware
     validation. Desktop USB and BLE discovery and submission are available (paired cutters on Linux, a scan for advertising cutters on macOS); live status, active Bluetooth scanning on Linux, interactive mat preview,
     multi-cutter output and batch jobs remain open. Cricut hardware control is out of
-    scope without a public protocol.
+    scope without a public protocol. A GP-GL, HP-GL or DMPL plotter can be reached at a
+    typed `tcp://HOST:PORT`; missing: a desktop entry for Grbl and Silhouette models, send
+    modes, the job queue, Test Cut and status over the network, discovery, and any try on a
+    real plotter.
 23. **Path editing tools**: the desktop now has Silhouette's drawing set — Line, Polyline,
     Curve, Arc, Freehand, Smooth Freehand, Knife and Eraser — with Shift/Alt modifiers,
     polygon/star/corner options, and point editing with click-to-add, a right-click point
     menu, drag-an-end-to-join, break/join/close, corner/smooth, flat/curve, simplify and a
-    node count (Points panel). Still to check or build against Silhouette: on-canvas
-    rounded-corner handles (needs parametric rounded rectangles), clipboard and Paste in
-    Front, Select by Color, Detach Lines, Silhouette's separate rotation knob above the
+    node count (Points panel). Desktop Copy, Cut and Paste use Craft Objects. Paste in
+    Front keeps the original position. Cross-app text, tables and clipped groups need a
+    sender-provided fallback. Images in groups paste independently. Rich text editing,
+    multiple paints and blend modes do not transfer. Still to check or build against
+    Silhouette: on-canvas rounded-corner handles (needs parametric rounded rectangles),
+    Select by Color, Detach Lines, Silhouette's separate rotation knob above the
     selection (the desktop rotates from the band outside a corner), a preference
     for what a tool does after use, and warp.
 24. **Trace**: the desktop Trace panel follows SS 5.0.556 (2026-11-23,
@@ -203,16 +215,18 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
     at SS's 300 dpi, while `ImportOptions` (`crates/import`, CLI/MCP) still defaults to
     96 dpi.
 25. **Print & Cut, beyond item 3**: File › Print opens the Print & Cut sheet (marks,
-    fills and line colours, at 100 %) or a PDF of the page in the system viewer, and View ›
-    Show Print Border draws a quarter-inch printable area. Panels › Print & Cut sets the
-    marks' length, thickness and inset, bleed, and warns about shapes over the marks.
-    Missing: printing placed images on the sheet, other mark styles, gradients, reading the
-    marks with the cutter's sensor, and calibration. Scan-to-cut
-    (PixScan) is low priority.
-26. **Formats**: DXF, PDF and EPS/AI vector import (File › Import), PDF/PNG/JPEG export
+    fills, line colours and placed raster images, at 100 %) or a PDF of the page in the
+    system viewer, and View › Show Print Border draws a quarter-inch printable area.
+    Panels › Print & Cut sets the marks' length, thickness and inset, bleed, and warns
+    about shapes over the marks. Missing: other mark styles, gradients, reading the marks
+    with the cutter's sensor, and calibration. Scan-to-cut (PixScan) is low priority.
+26. **Formats**: DXF, CDR/CMX, HP-GL (`.plt`), PDF and EPS/AI vector import (File › Import; HP-GL
+    labels, symbols, tick marks and raster data are left out and reported), PDF/PNG/JPEG export
     (File › Export) and placed raster images are available with the fidelity limits in
     items 5, 11 and 12. The `.studio`/`.studio3` reader imports a limited, lossy subset;
-    writing, GSD and CDR remain unsupported. The desktop snapshots unsaved work every
+    writing and GSD remain unsupported. CDR/CMX import leaves out text, bitmaps, blend,
+    contour and brush groups and outline widths, and does not apply clipping; there is no
+    CDR export. The desktop snapshots unsaved work every
     30 s and offers earlier sessions' snapshots (File › Open Recovered…).
 27. **Documents and preferences**: one board per document and one document per window,
     with no tabs (Close Tab starts a new document). File › New opens a New Document dialog
@@ -253,7 +267,7 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
 34. **More cutters and formats** (see the Cutters and File formats tables in
     [`reference-apps.md`](reference-apps.md)): the model catalog and USB transport have
     expanded but need hardware validation, and not every model is supported. The readers
-    and exporters in items 5, 11, 12 and 26 cover subsets; HEIC, GSD and CDR remain
+    and exporters in items 5, 11, 12 and 26 cover subsets; HEIC and GSD remain
     unsupported. Cricut hardware control lacks a public protocol.
 35. **Multiple boards**: the document model supports extra pages and the command
     layer can create a document from templates. Desktop multi-page editing and a fully
@@ -264,9 +278,10 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
     panel sets the page, mat, orientation and grid. Make Guides turns a
     shape into its bounds' edge lines, not a guide of its own outline (guides are
     straight lines only).
-37. **Select menu**: Select Inverse, Select Same (fill, stroke, layer, operation), Next
-    Object Above/Below, Select by Color and saved selections (Save/Edit Selection) exist.
-    Select Same stroke weight is missing.
+37. **Select menu**: Select Inverse, Select Same (fill, stroke, fill & stroke, stroke
+    weight, layer, operation, text attributes), Select Object (same layers, stray points,
+    open paths, text objects), Next Object Above/Below, Select by Color and saved
+    selections (Save/Edit Selection) exist.
 38. **Rhinestone, lattice and other generators**: the Effects panel runs rhinestone,
     sketch, stipple, emboss patterns, warp, puzzle, pop-up card, weed lines, lattice and
     stencil bridges, with a live preview; Free Distort and Lattice Distort bend shapes by
@@ -324,3 +339,11 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
 
 The menu-bar placement and proposed engine command for each of these is in
 [`menu-map.md`](menu-map.md).
+
+
+### Barcode output
+
+Tools › Barcode and QR code creates ordinary paths. To change the encoded text, generate
+a new code. The quiet zone is empty space, so moving or resizing the artwork can reduce it.
+Keep the area clear and scan a proof at production size. QR readers that assume a different
+encoding may misread non-ASCII UTF-8 text. Code 128 supports ASCII without GS1 functions.

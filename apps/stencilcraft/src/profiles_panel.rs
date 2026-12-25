@@ -22,7 +22,9 @@ impl StencilApp {
         let mut edit: Option<(usize, egui::Response)> = None;
         let mut recolor_click: Option<(usize, egui::Response)> = None;
         let mut extract = false;
+        #[cfg(not(target_arch = "wasm32"))]
         let mut import = false;
+        #[cfg(not(target_arch = "wasm32"))]
         let mut export = false;
         use craft_ui::runtime::memory::{SaveKey, run_value, set_run_value};
         const OPEN: SaveKey = SaveKey::new("stencilcraft.new_profile_open");
@@ -180,11 +182,14 @@ impl StencilApp {
             self.status = extraction_status(&found);
             self.push_limit_warning();
         }
-        if import {
-            self.import_profiles();
-        }
-        if export {
-            self.export_profiles();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if import {
+                self.import_profiles();
+            }
+            if export {
+                self.export_profiles();
+            }
         }
         if let Some(index) = link {
             self.request_profile_link(index);

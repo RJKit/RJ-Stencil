@@ -19,6 +19,7 @@ pub fn execute(args: &[String]) -> Result<(), String> {
     let mut columns = TilePreviewOptions::default().columns;
     let mut scale = TilePreviewOptions::default().scale;
     let mut marks = false;
+    let mut scope = stencilcraft_tiling::TileScope::Page;
     let mut i = 0;
     while i < args.len() {
         let arg = args.get(i).map(String::as_str).unwrap_or("");
@@ -63,12 +64,19 @@ pub fn execute(args: &[String]) -> Result<(), String> {
                     .map_err(|_| format!("tile-preview: --scale {value}: expected a number"))?;
             }
             "--marks" => marks = true,
+            "--bounds" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or("tile-preview: --bounds needs page or artwork")?;
+                scope = stencilcraft_tiling::TileScope::parse(value).map_err(|e| e.to_string())?;
+            }
             "-h" | "--help" => {
                 println!(
                     "usage: stencilcraft-cli tile-preview --in FILE.stencilcraft --sheet WxH --out PAGE.svg"
                 );
                 println!(
-                    "flags: --overlap MM --columns N --scale N --marks (see `run --tile-sheet`)"
+                    "flags: --overlap MM --columns N --scale N --marks --bounds page|artwork (see `run --tile-sheet`)"
                 );
                 return Ok(());
             }
@@ -89,9 +97,17 @@ pub fn execute(args: &[String]) -> Result<(), String> {
             sheet_h,
             overlap_mm: overlap,
             marks,
+            scope,
         },
     )
     .map_err(|e| e.to_string())?;
+    // Before the preview, which fails when every shape is off the page: the warning is
+    // then the explanation.
+    if scope == stencilcraft_tiling::TileScope::Page
+        && let Some(warning) = stencilcraft_tiling::past_board_warning(&doc)
+    {
+        eprintln!("warning: {warning}");
+    }
     let svg =
         stencilcraft_svg::export_tile_preview(&pieces, &TilePreviewOptions { columns, scale })
             .map_err(|e| e.to_string())?;

@@ -11,8 +11,9 @@
   default, remembered for upgrades), Ready, a progress page, and a Finish page with a ticked
   "Launch StencilCraft" box. Installs a Start Menu shortcut and an App Paths entry (so `stencilcraft`
   starts from the Run dialog), plus stencilcraft-cli. A Shortcuts page after the install folder offers
-  a desktop shortcut (ticked). `msiexec /qn` still installs silently, with the desktop shortcut
-  unless INSTALLDESKTOPSHORTCUT="" is passed.
+  a desktop shortcut (ticked on a first install). `msiexec /qn` still installs silently, with the
+  desktop shortcut unless INSTALLDESKTOPSHORTCUT=0 is passed. An update keeps the desktop shortcut
+  only if it is still on the desktop.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
@@ -54,9 +55,22 @@
       <ComponentRef Id="DesktopShortcut" />
     </Feature>
 
-    <!-- A desktop shortcut: the Shortcuts page's box (ticked), or INSTALLDESKTOPSHORTCUT="" on the
-         msiexec command line for none. Secure, so the wizard's choice reaches the install. -->
-    <Property Id="INSTALLDESKTOPSHORTCUT" Value="1" Secure="yes" />
+    <!-- A desktop shortcut: the Shortcuts page's box, or INSTALLDESKTOPSHORTCUT=0 on the msiexec
+         command line for none. Secure, so the wizard's choice reaches the install. No static
+         default (#323): the ArtCraft Launcher updates with /passive and no properties, so deleting
+         the shortcut is the only way its users can say no. AppSearch looks for it on the desktop
+         this per-machine package writes to (the all-users one) before the old version is removed;
+         the SetProperty after it turns the shortcut on for a first install (so the box starts
+         ticked), and for an update only if the shortcut is still there. A value given on the
+         command line wins. -->
+    <Property Id="INSTALLDESKTOPSHORTCUT" Secure="yes" />
+    <Property Id="EXISTINGDESKTOPSHORTCUT">
+      <DirectorySearch Id="DesktopShortcutSearch" Path="[DesktopFolder]" Depth="0">
+        <FileSearch Name="StencilCraft.lnk" />
+      </DirectorySearch>
+    </Property>
+    <SetProperty Id="INSTALLDESKTOPSHORTCUT" Value="1" After="AppSearch" Sequence="first"
+        Condition="NOT INSTALLDESKTOPSHORTCUT AND (NOT WIX_UPGRADE_DETECTED OR EXISTINGDESKTOPSHORTCUT)" />
 
     <!-- The setup wizard: WixUI_InstallDir without its licence page (the code is MIT OR
          Apache-2.0; there is nothing to accept). A later NewDialog on the same button wins. -->
@@ -129,10 +143,10 @@
       </Component>
     </ComponentGroup>
 
-    <!-- Installed only with INSTALLDESKTOPSHORTCUT set (the Shortcuts page's box); removed with the
+    <!-- Installed only with INSTALLDESKTOPSHORTCUT=1 (the Shortcuts page's box); removed with the
          app. A per-machine install puts it on the common desktop. `wix msi validate` reports ICE38,
          ICE43 and ICE57 for it: they take a desktop shortcut for per-user data, which it isn't here. -->
-    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="35B603D0-B374-4156-B92C-EB49E9965A13" Condition="INSTALLDESKTOPSHORTCUT">
+    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="35B603D0-B374-4156-B92C-EB49E9965A13" Condition="INSTALLDESKTOPSHORTCUT = 1">
       <Shortcut Id="DesktopShortcut" Name="StencilCraft" Description="StencilCraft cutting preparation app"
           Target="[#StencilcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="StencilcraftIcon.ico" IconIndex="0" />
       <RegistryValue Root="HKLM" Key="Software\StencilCraft" Name="DesktopShortcut" Value="1" Type="integer" KeyPath="yes" />

@@ -7,7 +7,9 @@ rust-version.workspace = true
 description = "StencilCraft command model, undo/redo, and document editing"
 
 [dependencies]
+craft-barcode = { workspace = true }
 craft-svg = { workspace = true }
+craft-text = { workspace = true, features = ["find"] }
 kurbo = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

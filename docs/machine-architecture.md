@@ -124,7 +124,7 @@ never sends a byte.
 |---|---|---|---|
 | `usb`, `usb:BUS-ADDR` | `UsbTransport` | `usb` | `nusb` 0.2 (MIT OR Apache-2.0): bulk OUT/IN on interface 0, kernel driver detached, 5 s timeouts. Not yet exercised on hardware. |
 | `/dev/ttyUSB0[@BAUD]`, `serial:COM3` | `SerialTransport` | `serial` | USB-CDC (Grbl/Marlin boards, many plotters), RS-232, OS-paired Bluetooth RFCOMM ports |
-| `tcp:HOST:PORT` | `TcpTransport` | — | raw sockets (port 9100 print servers, serial-to-Ethernet bridges, Grbl over Wi-Fi) |
+| `tcp:HOST:PORT`, `tcp://HOST:PORT` (StencilCraft's `transport_spec`) | `TcpTransport` | — | raw sockets (port 9100 print servers, serial-to-Ethernet bridges, Grbl over Wi-Fi) |
 | `file:PATH`, `stdout` | `FileTransport` | — | spool; not interactive |
 | — | `MockTransport`, `RecordingTransport` | — | scripted replies / dry-run capture for tests |
 

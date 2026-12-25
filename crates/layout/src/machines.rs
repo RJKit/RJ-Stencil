@@ -191,7 +191,7 @@ pub static MACHINES: std::sync::LazyLock<Vec<MachineProfile>> = std::sync::LazyL
                 trail_mm: 0.0,
             }),
             print_max_mm: None,
-            marks: MarkStyle::FourCorner,
+            marks: MarkStyle::Silhouette,
         },
         MachineProfile {
             id: "silhouette-portrait",

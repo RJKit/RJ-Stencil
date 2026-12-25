@@ -12,7 +12,7 @@ architecture (CutJob, Capabilities, Protocol, Transport, DeviceRegistry) is in
 ## Safety contract
 
 - **Dry run by default.** `cut` prints a transcript; `--out FILE` writes the byte
-  stream to a file. Neither touches hardware. Only `--device …` sends, or the explicit desktop USB Send action moves hardware. The engine also exposes
+  stream to a file. Neither touches hardware. Only `--device …` sends, or an explicit desktop Send action moves hardware. The engine also exposes
   `hardware.cut` with `send: true`; control clients must treat this as a physical action.
 - **Reject, never clamp.** `encode_job` checks every value against the model's
   catalog row and returns `MachineError::Limit` naming the knob and the allowed
@@ -21,6 +21,9 @@ architecture (CutJob, Capabilities, Protocol, Transport, DeviceRegistry) is in
   sharpening (0–2 mm), mat, registration geometry, non-finite or negative
   coordinates, more than 2 000 000 points, and the cut area (design + margins must
   fit the model's cut area, the mat, the loaded media and the registration area).
+  There is one exception: `hardware.cut` (the Send tab and MCP) leaves out force or speed,
+  instead of refusing it, on a model that takes it from its panel, and lists it in
+  `not_sent` in the reply.
 - **Undocumented = refused.** Where the catalog has no published force/speed range
   the encoder refuses an explicit value ("set it on the panel"); where no cut width
   is known it requires `--media-size`; where no protocol is published it refuses to
@@ -231,8 +234,34 @@ CLI:
   USB devices as `usb:BUS-ADDR VID:PID model`; `--status` sends only the read-only
   status and version queries.
 - `stencilcraft-cli cut --in FILE --model ID [options]` — dry run; `--out FILE`
-  writes the stream; `--device usb[:BUS-ADDR]` or `--device /dev/ttyUSB0` performs
-  the real send (the deliberate step; build with the matching feature).
+  writes the stream; `--device usb[:BUS-ADDR]`, `--device /dev/ttyUSB0` or
+  `--device tcp://HOST:PORT` performs the real send (the deliberate step; USB and serial
+  need the matching feature).
+
+## Network plotters (hardware validation pending)
+
+A plotter, print server or serial-to-Ethernet bridge that takes the plot data on a raw
+TCP port (often 9100) is addressed as `tcp://HOST:PORT`; `tcp:HOST:PORT` works too. There
+is no discovery: the address is typed.
+
+- CLI: `cut --device tcp://192.168.1.20:9100`, for any model with an encoder.
+- Desktop: with a GP-GL, HP-GL or DMPL model chosen (Graphtec CE and the generic
+  plotters), the Send tab has a **Network plotter** section. It takes the address, then
+  **Validate network cut** before **Send cut over network**. It sends the whole design;
+  send modes, the job queue and the Machine menu's Cut and Test Cut are not offered for it.
+- Engine and MCP: `hardware.cut` with the address as `location` and `send: true`.
+
+`hardware.cut` sends over the network to GP-GL, HP-GL and DMPL models only. Encoder and
+limits are those of the other transports, and nothing is sent without an explicit send. On
+a model that takes force or speed from its panel, that value is not sent (`not_sent` in the
+reply). The connection and each write give up after five seconds, so a plotter that stops
+accepting data for longer in the middle of a long job ends the send with an error; part of
+the job may already be in the plotter, so check it before sending again. Sending runs off
+the UI thread. Sent bytes do not mean the plotter has finished.
+
+On macOS 15 and later the system asks to allow StencilCraft on the local network the first
+time it connects; if that was refused, turn it on in System Settings › Privacy & Security ›
+Local Network. Not yet tried on a plotter.
 
 ## Desktop preparation profiles
 

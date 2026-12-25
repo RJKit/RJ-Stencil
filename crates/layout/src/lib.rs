@@ -30,8 +30,8 @@ pub use mats::{
     Placement, layout_mats, nest_on_page,
 };
 pub use print::{
-    PrintItem, PrintOptions, PrintSheet, art_area, print_sheets, registration_marks, sheet_to_png,
-    sheets_to_pdf,
+    PrintItem, PrintOptions, PrintSheet, REGISTRATION_SQUARE_MM, art_area, mark_square_mm,
+    marks_box, print_sheets, registration_marks, sheet_to_png, sheets_to_pdf,
 };
 
 use kurbo::{BezPath, PathEl, Point};

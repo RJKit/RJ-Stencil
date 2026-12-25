@@ -68,6 +68,7 @@ impl StencilApp {
             &self.engine.doc.operations,
             &self.detached_ops,
         );
+        let focus_unsupported = crate::machine_catalog::focus_unsupported(self.send.model);
         let mut open = self.profile_edit_open || self.profile_edit.is_some();
         let shown = Dialog::new(format!("Profile: {}", profile.name))
             .id_salt(("profile-settings", index))
@@ -104,14 +105,20 @@ impl StencilApp {
                               help: &str,
                               value: &mut f64,
                               range: std::ops::RangeInclusive<f64>,
-                              unit: &str| {
+                              unit: &str,
+                              unsupported: Option<&str>| {
+                    // The tooltip leads with why the field is off, then says what it is.
+                    let details = match unsupported {
+                        Some(why) => format!("{why} {}", crate::i18n::t(help)),
+                        None => crate::i18n::t(help),
+                    };
                     Row::new().show(ui, |ui, _| {
                         Stack::new()
                             .width(craft_ui::contract::LeastWidth::SideMenu)
                             .show(ui, |ui, _| {
                                 Row::new().show(ui, |ui, _| {
                                     let _ = Text::new(label.to_owned()).show(ui);
-                                    let _ = DetailText::new("(i)", crate::i18n::t(help))
+                                    let _ = DetailText::new("(i)", details.clone())
                                         .shade(Shade::Muted)
                                         .show(ui);
                                 });
@@ -123,6 +130,7 @@ impl StencilApp {
                             .range(range)
                             .max_decimals(3)
                             .unit(panels::unit_text(unit))
+                            .enabled(unsupported.is_none())
                             .show(ui);
                         if let Some(v) = live_number(&edit.events) {
                             *value = v / per;
@@ -136,6 +144,7 @@ impl StencilApp {
                     &mut draft.0.power,
                     0.0..=100.0,
                     "{n}%",
+                    None,
                 );
                 number(
                     ui,
@@ -144,6 +153,7 @@ impl StencilApp {
                     &mut draft.0.speed_mm_per_min,
                     0.0..=100_000.0,
                     "{n} mm/min",
+                    None,
                 );
                 Row::new().show(ui, |ui, _| {
                     Stack::new()
@@ -178,6 +188,7 @@ impl StencilApp {
                     &mut draft.0.focus_mm,
                     -100.0..=100.0,
                     "{n} mm",
+                    focus_unsupported.as_deref(),
                 );
                 // Kerf compensates a contour; a swept area or a raster has no contour to
                 // compensate.
@@ -193,6 +204,7 @@ impl StencilApp {
                         &mut draft.0.kerf_mm,
                         0.0..=10.0,
                         "{n} mm",
+                        None,
                     );
                 }
                 // The strategy's own parameters, exactly as the operation popover shows them:

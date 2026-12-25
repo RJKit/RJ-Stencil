@@ -1,14 +1,18 @@
-//! File import into a StencilCraft document: SVG/SVGZ, DXF, PDF, EPS/PS, Illustrator `.ai`,
-//! and raster images placed as an image object to trace. Detection, reader selection, codecs, and
-//! vector parsing come from craft-libs; this crate maps their neutral results into Stencil data.
+//! File import into a StencilCraft document: SVG/SVGZ, DXF, HP-GL, `.cdr`/`.cmx`, PDF, EPS/PS,
+//! Illustrator `.ai`, and raster images placed as an image object to trace. Detection, reader
+//! selection, codecs, and vector parsing come from craft-libs; this crate maps their neutral
+//! results into Stencil data.
 //!
 //! Vector art comes in "as is" (1:1, the source page as the board) or fitted to a
 //! page, and open paths whose endpoints meet within a tolerance can be joined into
 //! polylines (DXF drawings are often loose `LINE`s). Only path geometry is read: fills,
-//! text and embedded images in vector files are not. SVG source tags, classes, layers and stroke
-//! colors are retained when they affect Stencil's layer/style mapping.
+//! text and embedded images in vector files are not (`.cdr`/`.cmx` also keep fill colours).
+//! SVG source tags, classes, layers and stroke colors are retained when they affect Stencil's
+//! layer/style mapping.
 
+mod cdr;
 mod handlers;
+mod plt;
 mod render;
 
 use std::collections::HashMap;
@@ -100,12 +104,24 @@ fn bad(name: &str, message: impl std::fmt::Display) -> ImportError {
 
 /// Read a file (bounded) and import it.
 pub fn import_file(path: &str, options: &ImportOptions) -> Result<Document, ImportError> {
+    import_bytes(&read_bounded(path)?, path, options)
+}
+
+/// [`import_file`], also returning what was left out of a CDR, CMX or HP-GL drawing, to show
+/// the user.
+pub fn import_file_with_warnings(
+    path: &str,
+    options: &ImportOptions,
+) -> Result<(Document, Vec<String>), ImportError> {
+    import_bytes_with_warnings(&read_bounded(path)?, path, options)
+}
+
+fn read_bounded(path: &str) -> Result<Vec<u8>, ImportError> {
     let size = std::fs::metadata(path).map_err(|e| bad(path, e))?.len();
     if size > craft_file_import::MAX_INPUT_BYTES as u64 {
         return Err(bad(path, "the file exceeds the 64 MiB input limit"));
     }
-    let bytes = std::fs::read(path).map_err(|e| bad(path, e))?;
-    import_bytes(&bytes, path, options)
+    std::fs::read(path).map_err(|e| bad(path, e))
 }
 
 /// Import file contents; `name` picks the format when the bytes don't, and labels errors.
@@ -114,12 +130,31 @@ pub fn import_bytes(
     name: &str,
     options: &ImportOptions,
 ) -> Result<Document, ImportError> {
+    let (document, warnings) = import_bytes_with_warnings(bytes, name, options)?;
+    for warning in warnings {
+        eprintln!("{name}: {warning}");
+    }
+    Ok(document)
+}
+
+/// [`import_bytes`], returning the warnings of [`import_file_with_warnings`].
+pub fn import_bytes_with_warnings(
+    bytes: &[u8],
+    name: &str,
+    options: &ImportOptions,
+) -> Result<(Document, Vec<String>), ImportError> {
     if bytes.len() > craft_file_import::MAX_INPUT_BYTES {
         return Err(bad(name, "the file exceeds the 64 MiB input limit"));
     }
+    if let Some(kind) = cdr::detect(name, bytes) {
+        return cdr::import(kind, bytes, name, options);
+    }
+    if let Some(plot) = plt::import(bytes, name, options) {
+        return plot;
+    }
     let format = craft_file_import::format_for(name, bytes)
         .ok_or_else(|| bad(name, "unrecognised or unsupported import format"))?;
-    read_format(format, bytes, name, options)
+    read_format(format, bytes, name, options).map(|document| (document, Vec::new()))
 }
 
 pub(crate) fn read_format(

@@ -34,8 +34,10 @@ pub(crate) fn action_available(action: Action) -> bool {
     !matches!(
         action,
         Action::OpenRecent(_)
+            | Action::ShowInFolder
             | Action::SaveAsDoc
             | Action::SaveCopyDoc
+            | Action::RevertDoc
             | Action::ToggleHome
             | Action::ExportPrintCutSvg
             | Action::ExportDxf
@@ -51,6 +53,7 @@ pub(crate) fn action_available(action: Action) -> bool {
             | Action::CancelSend
             | Action::LoadOnMat(_)
             | Action::Print
+            | Action::SetScreenMode(_)
             | Action::NotYet
             | Action::ShowPanel(WorkspacePanel::Library)
     )
@@ -396,4 +399,15 @@ impl StencilApp {
     pub fn save_selection_dialog(&mut self) {
         self.web_unavailable();
     }
+
+    pub fn export_selection_dialog(&mut self) {
+        let bytes = self.export_selection_bytes("svg");
+        self.web_download_export("selection.svg", bytes);
+    }
+
+    pub fn request_revert_document(&mut self) {
+        self.web_unavailable();
+    }
+
+    pub(crate) fn revert_question(&mut self, _ui: &mut eframe::egui::Ui) {}
 }

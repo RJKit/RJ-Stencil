@@ -77,12 +77,18 @@ impl Picker {
         match self.take() {
             Some(Pick::Path(path)) => Some(path),
             Some(Pick::Cancel) => None,
+            #[cfg(not(target_arch = "wasm32"))]
             None => {
                 let mut dialog = rfd::FileDialog::new();
                 for (name, extensions) in filters {
                     dialog = dialog.add_filter(*name, extensions);
                 }
                 dialog.pick_file()
+            }
+            #[cfg(target_arch = "wasm32")]
+            None => {
+                let _ = filters;
+                None
             }
         }
     }
@@ -92,6 +98,7 @@ impl Picker {
         match self.take() {
             Some(Pick::Path(path)) => Some(path),
             Some(Pick::Cancel) => None,
+            #[cfg(not(target_arch = "wasm32"))]
             None => {
                 let mut dialog = rfd::FileDialog::new();
                 for (name, extensions) in filters {
@@ -110,6 +117,11 @@ impl Picker {
                     .unwrap_or(suggested);
                 dialog.set_file_name(file_name).save_file()
             }
+            #[cfg(target_arch = "wasm32")]
+            None => {
+                let _ = (filters, suggested);
+                None
+            }
         }
     }
 
@@ -118,7 +130,10 @@ impl Picker {
         match self.take() {
             Some(Pick::Path(path)) => Some(path),
             Some(Pick::Cancel) => None,
+            #[cfg(not(target_arch = "wasm32"))]
             None => rfd::FileDialog::new().pick_folder(),
+            #[cfg(target_arch = "wasm32")]
+            None => None,
         }
     }
 }

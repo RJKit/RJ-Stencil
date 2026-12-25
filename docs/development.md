@@ -230,3 +230,5 @@ permissions](https://docs.flatpak.org/en/latest/sandbox-permissions.html).
 ### Windows startup diagnostics
 
 A Windows desktop launch that cannot prepare its profile shows a recovery dialog. For unattended launches, set `STENCILCRAFT_NO_STARTUP_DIALOG=1` to keep errors on stderr and exit without a dialog. Help, version, and `--control` requests do not show it.
+
+On Windows the window starts on DirectX 12 alone when a graphics card supports it, so no Vulkan driver is loaded. Without such a card it uses OpenGL, or Windows' software renderer on a machine that has only that (32-bit builds always use OpenGL). `WGPU_BACKEND` (for example `vulkan` or `gl`) overrides the choice. The choice comes from `craft-gpu` in craft-libs.

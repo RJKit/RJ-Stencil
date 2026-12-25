@@ -1009,6 +1009,81 @@ impl StencilApp {
         }
     }
 
+    /// Current active font family and style (from selected/active text if any, else defaults).
+    fn active_text_family_and_style(&self) -> (String, String) {
+        if let Some(spec) = self
+            .text_style_targets()
+            .first()
+            .and_then(|id| self.text_spec_of(*id))
+        {
+            (spec.font.family, spec.font.style)
+        } else {
+            let font = self.text_font();
+            (font.family, font.style)
+        }
+    }
+
+    /// `(is_bold, is_italic)` and whether toggling `(bold, italic)` is available in the menu.
+    pub fn text_bold_italic_menu_state(&self) -> ((bool, bool), (bool, bool)) {
+        let (family, style) = self.active_text_family_and_style();
+        let (bold, italic) = style_traits(&style);
+        let has_target = !self.text_style_targets().is_empty();
+        if let Some(entry) = self.text_fonts.iter().find(|f| f.family == family) {
+            let can_bold = styled_face(&entry.styles, !bold, italic).is_some();
+            let can_italic = styled_face(&entry.styles, bold, !italic).is_some();
+            ((bold, italic), (can_bold, can_italic))
+        } else {
+            ((bold, italic), (has_target, has_target))
+        }
+    }
+
+    /// Type › Bold / Type › Italic: switch the active text (or default font) to the matching face.
+    pub fn toggle_text_face(&mut self, toggle_bold: bool) {
+        self.ensure_fonts();
+        let (family, style) = self.active_text_family_and_style();
+        let (bold, italic) = style_traits(&style);
+        let (want_bold, want_italic) = if toggle_bold {
+            (!bold, italic)
+        } else {
+            (bold, !italic)
+        };
+        let styles: Vec<String> = self
+            .text_fonts
+            .iter()
+            .find(|f| f.family == family)
+            .map(|f| f.styles.clone())
+            .unwrap_or_default();
+        let Some(face) = styled_face(&styles, want_bold, want_italic) else {
+            self.status = if toggle_bold {
+                format!("{family} has no bold face")
+            } else {
+                format!("{family} has no italic face")
+            };
+            return;
+        };
+        self.text_family = family;
+        self.text_style.font_style = face;
+        self.apply_text_style(TextEdit {
+            font: Some(self.text_font()),
+            ..TextEdit::default()
+        });
+    }
+
+    /// Type › Recent Fonts: switch the active text (or default font) to a recently used family.
+    pub fn use_recent_font(&mut self, index: usize) {
+        let Some(family) = self.prefs.recent_fonts.get(index).cloned() else {
+            return;
+        };
+        self.ensure_fonts();
+        self.text_family = family.clone();
+        self.text_style.font_style.clear();
+        self.note_recent_font(&family);
+        self.apply_text_style(TextEdit {
+            font: Some(self.text_font()),
+            ..TextEdit::default()
+        });
+    }
+
     /// Type › Type on a Path: the selected text follows the other selected shape's outline.
     pub fn type_on_path(&mut self) {
         let text = self.selected_text_ids().next();
@@ -1463,5 +1538,45 @@ mod bold_italic_tests {
             None,
             "no bold face"
         );
+    }
+
+    #[test]
+    fn menu_bold_italic_and_recent_fonts_update_selected_text_and_defaults() {
+        let single_line = stencilcraft_engine::text::SINGLE_LINE_FAMILY;
+        let mut app = StencilApp::new(None);
+        app.text_fonts = vec![
+            stencilcraft_engine::text::FontFamily {
+                family: "Demo".into(),
+                styles: vec![
+                    "Regular".into(),
+                    "Bold".into(),
+                    "Italic".into(),
+                    "Bold Italic".into(),
+                ],
+                single_line: false,
+            },
+            stencilcraft_engine::text::FontFamily {
+                family: single_line.into(),
+                styles: vec!["Regular".into()],
+                single_line: true,
+            },
+        ];
+        app.text_family = "Demo".into();
+        app.text_style.font_style = "Regular".into();
+        let ((b, i), (can_b, can_i)) = app.text_bold_italic_menu_state();
+        assert!(!b && !i && can_b && can_i);
+
+        app.handle_menu_action(crate::TopMenuAction::ToggleTextBold);
+        assert_eq!(app.text_style.font_style, "Bold");
+        app.handle_menu_action(crate::TopMenuAction::ToggleTextItalic);
+        assert_eq!(app.text_style.font_style, "Bold Italic");
+        app.handle_menu_action(crate::TopMenuAction::ToggleTextBold);
+        assert_eq!(app.text_style.font_style, "Italic");
+
+        app.prefs.recent_fonts = vec![single_line.into(), "Demo".into()];
+        app.handle_menu_action(crate::TopMenuAction::UseRecentFont(0));
+        assert_eq!(app.text_family, single_line);
+        let ((_, _), (can_b, can_i)) = app.text_bold_italic_menu_state();
+        assert!(!can_b && !can_i, "single-line font has only Regular");
     }
 }

@@ -36,6 +36,7 @@ pub struct DocSlot {
     open_path: Option<String>,
     mat: stencilcraft_machine::Mat,
     selected: Vec<u64>,
+    last_selection: Vec<u64>,
     /// The placed images picked with them (Select All and a marquee pick both).
     selected_images: Vec<u64>,
     geo: GeoState,
@@ -57,6 +58,8 @@ pub struct DocTabs {
     next_id: u64,
     /// A tab with unsaved changes waiting for Discard or Cancel.
     pub pending_close: Option<u64>,
+    /// File › Close All requested while at least one tab has unsaved changes.
+    pub pending_close_all: bool,
 }
 
 impl Default for DocTabs {
@@ -66,6 +69,7 @@ impl Default for DocTabs {
             entries: vec![TabEntry { id: 1, slot: None }],
             next_id: 2,
             pending_close: None,
+            pending_close_all: false,
         }
     }
 }
@@ -177,7 +181,7 @@ impl StencilApp {
         self.op_rename_open = false;
         self.pending_profile_link = None;
         self.operation_highlight = None;
-        self.kerf_preview_cache = None;
+        self.clear_kerf_preview_state();
         self.gcode_preview_cache = Default::default();
         self.snap_lines.clear();
     }
@@ -200,6 +204,7 @@ impl StencilApp {
             open_path: self.open_path.take(),
             mat: self.mat,
             selected: self.selected_shapes.clone(),
+            last_selection: std::mem::take(&mut self.last_selection),
             selected_images: self.selected_images.clone(),
             geo: self.take_geo_state(),
             view: self.view,
@@ -207,6 +212,7 @@ impl StencilApp {
             last_board: self.last_board,
         };
         self.set_selection([]);
+        self.last_selection.clear();
         self.selected_image = None;
         // The operation selection went into the slot with the rest of the tab state.
         self.op_selection = Selection::default();
@@ -251,6 +257,7 @@ impl StencilApp {
         // Restore the shapes exactly: a child selected in the tree must not widen to its
         // group when its tab comes back.
         self.select_exact(slot.selected);
+        self.last_selection = slot.last_selection;
         self.selected_images = slot.selected_images;
         self.selected_image = if self.selected_shapes.is_empty() {
             self.selected_images.last().copied()
@@ -417,6 +424,38 @@ impl StencilApp {
         self.tabs.entries.retain(|e| e.id != id);
     }
 
+    /// File › Close All: closes every open tab, asking once when any tab has unsaved changes.
+    pub fn request_close_all_tabs(&mut self) {
+        if self.any_tab_modified() {
+            self.tabs.pending_close_all = true;
+        } else {
+            self.close_all_tabs();
+        }
+    }
+
+    /// Close every open tab without asking, leaving a single fresh untitled document.
+    pub fn close_all_tabs(&mut self) {
+        self.discard_all_recovery_snapshots();
+        self.end_live_drafts();
+        self.tabs.entries = vec![TabEntry { id: 1, slot: None }];
+        self.tabs.active = 1;
+        self.tabs.next_id = 2;
+        self.tabs.pending_close = None;
+        self.tabs.pending_close_all = false;
+        self.engine = stencilcraft_engine::Engine::default();
+        #[cfg(target_arch = "wasm32")]
+        self.invalidate_web_imports();
+        self.saved_document = self.engine.doc.clone();
+        self.doc_title = "Untitled-1".to_string();
+        self.open_path = None;
+        self.set_selection([]);
+        self.last_selection.clear();
+        self.selected_image = None;
+        self.reset_geo_state();
+        self.view_initialized = false;
+        self.last_board = None;
+    }
+
     /// Window menu document entries, using the same titles as the tab strip.
     pub(crate) fn menu_tabs(&self) -> Vec<(u64, String, bool)> {
         self.tabs
@@ -507,30 +546,57 @@ impl StencilApp {
     pub(crate) fn close_question(&mut self, ui: &mut egui::Ui) {
         use craft_ui::dialog::Dialog;
         use craft_ui::sections::{DialogRole, FooterButton};
-        let Some(id) = self.tabs.pending_close else {
+        if let Some(id) = self.tabs.pending_close {
+            let mut open = true;
+            let shown = Dialog::new("Discard unsaved changes?")
+                .id_salt("discard-before-close")
+                .opened(Bind::bound(&mut open))
+                .buttons([
+                    FooterButton::new("Discard changes", DialogRole::Accept),
+                    FooterButton::new("Cancel", DialogRole::Cancel),
+                ])
+                .show(ui, |ui, _| {
+                    let message = if cfg!(target_arch = "wasm32") {
+                        "This document has changes that may not be saved. Check your downloads before discarding, or cancel to download a copy."
+                    } else {
+                        "This document has changes that are not saved. Cancel to save it first."
+                    };
+                    let _ = craft_ui::display::Text::new(message).show(ui);
+                });
+            if shown.output.picked == Some(0) {
+                self.tabs.pending_close = None;
+                self.close_tab(id);
+            } else if !open || shown.output.closed.is_some() {
+                self.tabs.pending_close = None;
+            }
             return;
-        };
+        }
+        if !self.tabs.pending_close_all {
+            return;
+        }
+        let dirty_count = self.modified_tab_count();
         let mut open = true;
         let shown = Dialog::new("Discard unsaved changes?")
-            .id_salt("discard-before-close")
+            .id_salt("discard-before-close-all")
             .opened(Bind::bound(&mut open))
             .buttons([
-                FooterButton::new("Discard changes", DialogRole::Accept),
+                FooterButton::new("Discard all", DialogRole::Accept),
                 FooterButton::new("Cancel", DialogRole::Cancel),
             ])
             .show(ui, |ui, _| {
-                let message = if cfg!(target_arch = "wasm32") {
-                    "This document has changes that may not be saved. Check your downloads before discarding, or cancel to download a copy."
+                let message = if dirty_count == 1 {
+                    "One open document has unsaved changes. Cancel to save it first.".to_string()
                 } else {
-                    "This document has changes that are not saved. Cancel to save it first."
+                    format!(
+                        "{dirty_count} open documents have unsaved changes. Cancel to save them first."
+                    )
                 };
                 let _ = craft_ui::display::Text::new(message).show(ui);
             });
         if shown.output.picked == Some(0) {
-            self.tabs.pending_close = None;
-            self.close_tab(id);
+            self.close_all_tabs();
         } else if !open || shown.output.closed.is_some() {
-            self.tabs.pending_close = None;
+            self.tabs.pending_close_all = false;
         }
     }
 
@@ -869,5 +935,30 @@ mod tests {
             "the first tab's operation selection came back"
         );
         assert_eq!(app.op_selection.lead, Some(OpKey::Op(first_op)));
+    }
+
+    #[test]
+    fn close_all_tabs_prompts_when_modified_and_resets_when_clean() {
+        let mut app = StencilApp::new(None);
+        assert!(app.open_blank_tab());
+        assert!(app.open_blank_tab());
+        assert_eq!(app.tabs.entries.len(), 3);
+        app.request_close_all_tabs();
+        assert!(!app.tabs.pending_close_all);
+        assert_eq!(app.tabs.entries.len(), 1);
+
+        // Now dirty one tab and open another: Close All asks first.
+        add_rect(&mut app);
+        assert!(app.open_blank_tab());
+        assert_eq!(app.tabs.entries.len(), 2);
+        app.request_close_all_tabs();
+        assert!(app.tabs.pending_close_all);
+        assert_eq!(app.tabs.entries.len(), 2);
+
+        app.close_all_tabs();
+        assert!(!app.tabs.pending_close_all);
+        assert_eq!(app.tabs.entries.len(), 1);
+        assert_eq!(app.engine.doc.shape_count(), 0);
+        assert!(!app.is_modified());
     }
 }
